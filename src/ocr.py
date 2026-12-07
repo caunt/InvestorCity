@@ -1,58 +1,44 @@
-"""OCR with RapidOCR (PaddleOCR models on onnxruntime), in the container: it reads Roblox's small UI text better than
-Windows OCR did (live comparison 2026-12-07: "$1,750,000" where Windows read "$1.750.ooo"; every building card's
-values where Windows read almost none), and it costs the VM no CPU."""
+"""OCR with RapidOCR, in the container: better than Windows OCR on the game's small text, and no CPU from the VM."""
 
-from __future__ import annotations
-
-import logging
 import threading
 
 import numpy as np
 from PIL import Image
+from rapidocr_onnxruntime import RapidOCR
 
-from .screen import Box, Line, merge_lines
-
-log = logging.getLogger("investorcity")
+from .screen import Box, Line, merge
 
 
 def _words(text: str, x: float, y: float, w: float, h: float) -> list[Box]:
-    """RapidOCR gives a box per line: words get the part of it their characters take."""
-    n = max(1, len(text))
+    """RapidOCR boxes whole lines; each word gets the share of the box its characters take."""
     words, pos = [], 0
     for token in text.split():
         start = text.index(token, pos)
         pos = start + len(token)
-        words.append(Box(x + w * start / n, y, w * len(token) / n, h, token))
+        words.append(Box(x + w * start / len(text), y, w * len(token) / len(text), h, token))
     return words
 
 
 class Ocr:
-    def __init__(self, threads: int = 4) -> None:
-        from rapidocr_onnxruntime import RapidOCR  # heavy: loaded once, when the first screen is read
-
-        try:
-            self._engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
-        except TypeError:   # older RapidOCR without these options
-            self._engine = RapidOCR()
+    def __init__(self, threads: int) -> None:
+        self._engine = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
         self._lock = threading.Lock()
 
-    def read(self, image: Image.Image, off_x: float = 0, off_y: float = 0, scale: float = 1.0) -> list[Line]:
-        """Lines of text in window pixels (image pixels / scale + offset)."""
-        img = image if scale == 1.0 else image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
-        arr = np.asarray(img.convert("RGB"))[:, :, ::-1].copy()   # RapidOCR works on BGR arrays (OpenCV's order)
+    def read(self, image: Image.Image, x: float = 0, y: float = 0, scale: float = 1) -> list[Line]:
+        """Lines in window pixels: image pixels / scale + (x, y)."""
+        if scale != 1:
+            image = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)
+        pixels = np.asarray(image.convert("RGB"))[:, :, ::-1].copy()  # BGR, as OpenCV loads images
         with self._lock:
-            result, _ = self._engine(arr)
+            result, _ = self._engine(pixels)
         lines = []
         for quad, text, _score in result or []:
-            xs = [p[0] for p in quad]
-            ys = [p[1] for p in quad]
-            x0, y0 = min(xs) / scale + off_x, min(ys) / scale + off_y
-            w, h = (max(xs) - min(xs)) / scale, (max(ys) - min(ys)) / scale
-            words = _words(str(text).strip(), x0, y0, w, h)
+            xs, ys = [p[0] / scale for p in quad], [p[1] / scale for p in quad]
+            words = _words(str(text).strip(), min(xs) + x, min(ys) + y, max(xs) - min(xs), max(ys) - min(ys))
             if words:
                 lines.append(Line(words))
         return lines
 
     def read_thorough(self, image: Image.Image) -> list[Line]:
-        """Also at 2x (small text such as a lone stock digit reads better enlarged); the same text read twice counts once."""
-        return merge_lines(self.read(image) + self.read(image, scale=2.0))
+        """Also enlarged: small text such as a lone digit reads better at 2x."""
+        return merge(self.read(image) + self.read(image, scale=2))

@@ -1,13 +1,9 @@
-"""What OCR read off the Roblox window, and finding text in it, tolerant of OCR mistakes.
+"""OCR'd text of the Roblox window, and finding targets in it.
 
-A target is written one of two ways:
-  '~Use 1'  a LABEL. Compared in a forgiving form (see text.canon): OCR's "Use I" is "Use 1", "Manage," is "Manage".
-            Labels of 7+ such characters may also differ by one character. It matches a run of consecutive words in
-            an OCR line ("Manage" inside "Manage, Vehicles"). '~^Label' must start its line, '~Label$' must end it.
-  'regex'   anything else: a case-insensitive regular expression matched against whole OCR lines.
+A target is a label or a regex. A label starts with '~' and matches a run of words in its canonical form (labels of
+7+ characters may differ by one); '~^Label' must start its line, '~Label$' must end it. Anything else is a
+case-insensitive regex over whole lines.
 """
-
-from __future__ import annotations
 
 import re
 from collections.abc import Sequence
@@ -17,7 +13,7 @@ from typing import Literal
 
 from PIL import Image
 
-from .errors import AmbiguousTarget
+from .errors import AmbiguousTargetError
 from .text import canon, edit_distance
 
 Relation = Literal["near", "row", "column", "above"]
@@ -25,8 +21,6 @@ Relation = Literal["near", "row", "column", "above"]
 
 @dataclass(slots=True)
 class Box:
-    """A box in window pixels, with the text read there."""
-
     x: float
     y: float
     w: float
@@ -49,32 +43,23 @@ class Box:
     def bottom(self) -> float:
         return self.y + self.h
 
+    def contains(self, x: float, y: float, margin: float = 0) -> bool:
+        return self.x - margin <= x <= self.right + margin and self.y - margin <= y <= self.bottom + margin
 
-def box_around(words: Sequence[Box]) -> Box:
-    x1 = min(w.x for w in words)
-    y1 = min(w.y for w in words)
-    x2 = max(w.right for w in words)
-    y2 = max(w.bottom for w in words)
-    return Box(x1, y1, x2 - x1, y2 - y1, " ".join(w.text for w in words))
-
-
-def point_box(x: float, y: float, text: str = "") -> Box:
-    return Box(x, y, 0, 0, text)
+    def overlaps(self, other: "Box") -> bool:
+        """Same spot: the overlap covers at least half of the smaller box."""
+        w = min(self.right, other.right) - max(self.x, other.x)
+        h = min(self.bottom, other.bottom) - max(self.y, other.y)
+        return w > 0 and h > 0 and w * h >= 0.5 * min(max(1, self.w * self.h), max(1, other.w * other.h))
 
 
-def same_spot(a: Box, b: Box) -> bool:
-    """Two boxes cover the same spot: their overlap is at least half the smaller one."""
-    w = min(a.right, b.right) - max(a.x, b.x)
-    h = min(a.bottom, b.bottom) - max(a.y, b.y)
-    if w <= 0 or h <= 0:
-        return False
-    return w * h >= 0.5 * min(max(1.0, a.w * a.h), max(1.0, b.w * b.h))
+def around(boxes: Sequence[Box]) -> Box:
+    x, y = min(b.x for b in boxes), min(b.y for b in boxes)
+    return Box(x, y, max(b.right for b in boxes) - x, max(b.bottom for b in boxes) - y, " ".join(b.text for b in boxes))
 
 
 @dataclass(slots=True)
 class Line:
-    """One OCR line: its words (each a Box). The line's text is its words joined by single spaces."""
-
     words: list[Box]
 
     @property
@@ -83,12 +68,12 @@ class Line:
 
     @property
     def box(self) -> Box:
-        return box_around(self.words)
+        return around(self.words)
 
 
 @dataclass(eq=False)
 class Screen:
-    """Text read off the Roblox window. left/top: the window's place on the desktop (desktop pixels)."""
+    """Lines in window pixels; left/top place the window on the desktop."""
 
     lines: list[Line]
     left: int = 0
@@ -102,139 +87,100 @@ class Screen:
         return [line.box for line in self.lines if line.words]
 
 
-def merge_lines(lines: Sequence[Line]) -> list[Line]:
-    """Several reads of one frame: a later line on the spot of one already kept is the same text read twice."""
+def merge(lines: Sequence[Line]) -> list[Line]:
+    """Several reads of one frame: a line on the spot of one already kept is a duplicate."""
     kept: list[Line] = []
-    boxes: list[Box] = []
     for line in lines:
-        if not line.words:
-            continue
-        b = line.box
-        if any(abs(k.cy - b.cy) <= k.h + b.h and same_spot(k, b) for k in boxes):
-            continue
-        boxes.append(b)
-        kept.append(line)
+        if line.words and not any(k.box.overlaps(line.box) for k in kept):
+            kept.append(line)
     return kept
 
 
-def find_label_boxes(screen: Screen, label: str) -> list[Box]:
+def _label(screen: Screen, label: str) -> list[Box]:
     body = label[1:]
     at_start, at_end = body.startswith("^"), body.endswith("$")
-    want = canon(body.lstrip("^").rstrip("$"))
-    if not want:
-        raise ValueError(f"empty label {label!r}")
+    want = canon(body.strip("^$"))
     slack = 1 if len(want) >= 7 else 0
-    found: list[Box] = []
+    found = []
     for line in screen.lines:
-        words = line.words
-        n = len(words)
-        cn = [canon(w.text) for w in words]
-        # icons next to a label are often read as punctuation (": Renters"): such "words" don't count for ^ and $
-        first = 0
-        while first < n and not cn[first]:
-            first += 1
-        last = n - 1
-        while last >= 0 and not cn[last]:
-            last -= 1
-        for i in range(n):
-            if at_start and i > first:
+        words = [canon(w.text) for w in line.words]
+        real = [i for i, w in enumerate(words) if w]   # icons read as punctuation are not words
+        if not real:
+            continue
+        for i in real:
+            if at_start and i > real[0]:
                 break
-            if not cn[i]:
-                continue   # a run starts on a real word
             run = ""
-            for j in range(i, n):
-                run += cn[j]
+            for j in range(i, len(words)):
+                run += words[j]
                 if len(run) > len(want) + slack:
                     break
-                if at_end and j < last:
-                    continue
-                if len(run) >= len(want) - slack and edit_distance(run, want) <= slack:
-                    found.append(box_around(words[i : j + 1]))
+                if (not at_end or j >= real[-1]) and len(run) >= len(want) - slack and edit_distance(run, want) <= slack:
+                    found.append(around(line.words[i : j + 1]))
                     break
     return found
 
 
-def find_all(screen: Screen, pattern: str) -> list[Box]:
-    """Every place a target is on screen. Matches on the same spot (one label read twice) count once."""
-    if pattern.startswith("~"):
-        found = find_label_boxes(screen, pattern)
-    else:
-        rx = re.compile(pattern, re.I)
-        found = []
-        for line in screen.lines:
-            words = line.words
-            if not words:
-                continue
-            for m in rx.finditer(line.text):
-                pos, hit = 0, []
-                for w in words:
-                    end = pos + len(w.text)
-                    if end > m.start() and pos < m.start() + max(1, m.end() - m.start()):
-                        hit.append(w)
-                    pos = end + 1
-                if hit:
-                    found.append(box_around(hit))
+def _regex(screen: Screen, pattern: str) -> list[Box]:
+    found = []
+    for line in screen.lines:
+        for match in re.finditer(pattern, line.text, re.I):
+            pos, hit = 0, []
+            for word in line.words:
+                if pos + len(word.text) > match.start() and pos < max(match.end(), match.start() + 1):
+                    hit.append(word)
+                pos += len(word.text) + 1
+            if hit:
+                found.append(around(hit))
+    return found
+
+
+def find_all(screen: Screen, target: str) -> list[Box]:
+    """Every match; one label read twice (same spot, or same text a few px off) counts once."""
+    found = _label(screen, target) if target.startswith("~") else _regex(screen, target)
     kept: list[Box] = []
     for b in found:
-        twin = any(
-            same_spot(k, b)
-            or (canon(k.text) == canon(b.text) and abs(k.cx - b.cx) <= 0.5 * max(k.w, b.w) and abs(k.cy - b.cy) <= max(k.h, b.h))
-            for k in kept
-        )
-        if not twin:
+        if not any(k.overlaps(b) or (canon(k.text) == canon(b.text) and abs(k.cx - b.cx) <= 0.5 * max(k.w, b.w)
+                                     and abs(k.cy - b.cy) <= max(k.h, b.h)) for k in kept):
             kept.append(b)
     return kept
 
 
-def has(screen: Screen, pattern: str) -> bool:
-    return bool(find_all(screen, pattern))
+def has(screen: Screen, target: str) -> bool:
+    return bool(find_all(screen, target))
 
 
-def find(
-    screen: Screen,
-    pattern: str,
-    near: str | Sequence[str] | Box | None = None,
-    near_point: tuple[float, float] | None = None,
-    relation: Relation = "near",
-) -> Box | None:
-    """One target. Without an anchor there must be exactly one match: several are an error, never a guess.
-    near: a box, or a target that must be on screen exactly once, or a list of such targets tried in turn (OCR may
-    miss one). relation: near = closest; row = on the anchor's row; column = left-aligned with it; above = directly
-    above it (overlapping horizontally, at most 3 anchor heights higher). None when not on screen / nothing fits."""
-    every = find_all(screen, pattern)
-    if not every:
+def find(screen: Screen, target: str, near: str | Sequence[str] | Box | None = None,
+         relation: Relation = "near") -> Box | None:
+    """Exactly one match, or the one standing in `relation` to an anchor: a box, or the first of some targets that is
+    on screen exactly once. Several matches without an anchor are an error, never a guess."""
+    matches = find_all(screen, target)
+    if not matches:
         return None
-    anchor: Box | None = None
-    names = [n for n in ([near] if isinstance(near, str) else near if isinstance(near, (list, tuple)) else []) if n]
-    if names:
+    anchor = near if isinstance(near, Box) else None
+    if isinstance(near, (str, list, tuple)):
         ambiguous = []
-        for n in names:   # the first anchor that is on screen exactly once; an ambiguous one is skipped
-            anchors = find_all(screen, n)
-            if len(anchors) == 1:
-                anchor = anchors[0]
+        for name in [near] if isinstance(near, str) else near:
+            hits = find_all(screen, name)
+            if len(hits) == 1:
+                anchor = hits[0]
                 break
-            if len(anchors) > 1:
-                ambiguous.append(f"'{n}' {len(anchors)} times")
+            if hits:
+                ambiguous.append(f"'{name}' x{len(hits)}")
         if anchor is None:
             if ambiguous:
-                raise AmbiguousTarget(f"Anchor on screen more than once: {', '.join(ambiguous)}.")
+                raise AmbiguousTargetError(f"anchor on screen more than once: {', '.join(ambiguous)}")
             return None
-    elif isinstance(near, Box):
-        anchor = near
-    elif near_point is not None:
-        anchor = point_box(*near_point)
     if anchor is None:
-        if len(every) > 1:
-            raise AmbiguousTarget(f"'{pattern}' is on screen {len(every)} times; say which one.")
-        return every[0]
+        if len(matches) > 1:
+            raise AmbiguousTargetError(f"'{target}' is on screen {len(matches)} times")
+        return matches[0]
     a = anchor
-    if relation == "row":
-        fit = [b for b in every if abs(b.cy - a.cy) <= max(b.h, a.h)]
-    elif relation == "column":
-        fit = [b for b in every if abs(b.x - a.x) <= max(b.h, a.h)]
-    elif relation == "above":
-        fit = [b for b in every if b.bottom <= a.y + 2 and a.y - b.bottom <= 3 * a.h and b.x < a.right and b.right > a.x]
-    else:
-        fit = every
-    fit = [b for b in fit if b.cx != a.cx or b.cy != a.cy]
-    return min(fit, key=lambda b: (b.cx - a.cx) ** 2 + (b.cy - a.cy) ** 2, default=None)
+    fits = {
+        "near": lambda b: True,
+        "row": lambda b: abs(b.cy - a.cy) <= max(b.h, a.h),
+        "column": lambda b: abs(b.x - a.x) <= max(b.h, a.h),
+        "above": lambda b: b.bottom <= a.y + 2 and a.y - b.bottom <= 3 * a.h and b.x < a.right and b.right > a.x,
+    }[relation]
+    candidates = [b for b in matches if fits(b) and (b.cx, b.cy) != (a.cx, a.cy)]
+    return min(candidates, key=lambda b: (b.cx - a.cx) ** 2 + (b.cy - a.cy) ** 2, default=None)

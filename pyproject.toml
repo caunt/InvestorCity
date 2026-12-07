@@ -1,23 +1,9 @@
 [project]
 name = "investorcity"
-version = "0.1.0"
-description = "Keeps a Roblox client in Investor City around the clock inside a dockur Windows VM, with an HTTP API."
+version = "0.2.0"
+description = "Keeps a Roblox client in Investor City around the clock in a dockur Windows VM, with an HTTP API."
 requires-python = ">=3.12"
-dependencies = [
-    "fastapi>=0.115",
-    "uvicorn>=0.32",
-    "paramiko>=3.5",
-    "pillow>=11.0",
-    "numpy>=2.1",
-]
-
-[project.optional-dependencies]
-# The image installs RapidOCR without its opencv-python dependency (that one needs libGL); see the Dockerfile.
-ocr = ["rapidocr-onnxruntime>=1.4.4", "opencv-python-headless>=4.10"]
-dev = ["ruff>=0.8"]
-
-[project.scripts]
-investorcity = "investorcity.__main__:main"
+dependencies = ["fastapi>=0.115", "uvicorn>=0.32", "paramiko>=3.5", "pillow>=11.0", "numpy>=2.1"]
 
 [build-system]
 requires = ["hatchling>=1.25"]
@@ -30,12 +16,19 @@ packages = ["src"]
 "src" = "investorcity"
 
 [tool.ruff]
-line-length = 160
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM"]
-ignore = ["E731", "SIM105", "SIM108", "B008"]
-
-[tool.ruff.lint.per-file-ignores]
-"src/vm.py" = ["E501"]   # PowerShell inside a string
+select = ["ALL"]
+ignore = [
+    "D",                                                 # docstrings where they help, not on every function
+    "COM812",                                            # conflicts with the formatter
+    "EM", "TRY003",                                      # messages are written where the error is raised
+    "PLR2004",                                           # game geometry is measured constants
+    "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",  # game logic is branchy by nature
+    "FBT",                                               # boolean flags are clear here
+    "BLE001",                                            # the main loop must survive any error
+    "S311",                                              # random is not used for security
+    "ANN401",                                            # JSON data is Any
+]

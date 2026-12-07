@@ -1,217 +1,198 @@
-"""The VM, from inside the dockur container:
-  Monitor  QEMU's monitor socket: screenshots of the VM's screen (no CPU inside Windows)
-  Guest    SSH into Windows with dockur's USERNAME / PASSWORD (OpenSSH is installed by the OEM setup)
-  Agent    the desktop agent (agent.ps1) in the logged-in session: window, input, Roblox's process, log and settings.
-           Installed and updated over SSH, reached through an SSH tunnel to its port on the VM's 127.0.0.1.
-"""
-
-from __future__ import annotations
+"""The VM from inside the dockur container: its screen over QEMU's VNC, SSH into Windows, and the desktop agent.
+Nothing is written to disk on either side."""
 
 import base64
+import gzip
 import hashlib
 import json
-import logging
-import os
 import socket
+import struct
 import threading
 import time
 from importlib import resources
-from pathlib import Path
 from typing import Any
 
+import numpy as np
 import paramiko
 from PIL import Image
 
-from . import __version__
-from .errors import AgentError, AgentUnavailable, WatchdogError
-
-log = logging.getLogger("investorcity")
+from .errors import AgentError, AgentUnavailableError, WatchdogError
+from .logs import log
 
 
-class Monitor:
-    """QEMU's human monitor (HMP) on the unix socket dockur starts it with."""
+class Vnc:
+    """Screenshots from QEMU's VNC server, straight into memory."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, host: str = "127.0.0.1", port: int = 5900) -> None:
+        self.address = (host, port)
+        self._socket: socket.socket | None = None
+        self._size = (0, 0)
         self._lock = threading.Lock()
 
-    def _command(self, cmd: str, timeout: float = 15) -> str:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(str(self.path))
-            buf = b""
-            while not buf.endswith(b"(qemu) "):   # the banner, then the prompt
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-            s.sendall(cmd.encode() + b"\n")
-            out = b""
-            while not out.endswith(b"(qemu) "):
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                out += chunk
-        return out.decode(errors="replace")
+    def _read(self, n: int) -> bytes:
+        data = bytearray()
+        while len(data) < n:
+            chunk = self._socket.recv(n - len(data))
+            if not chunk:
+                raise WatchdogError("VNC connection closed")
+            data += chunk
+        return bytes(data)
 
-    def screendump(self) -> Image.Image:
-        """The VM's whole screen as QEMU shows it."""
+    def _connect(self) -> None:
+        self._socket = socket.create_connection(self.address, timeout=15)
+        self._socket.sendall(self._read(12))  # echo the protocol version
+        self._read(self._read(1)[0])  # security types; choose None
+        self._socket.sendall(b"\x01")
+        if struct.unpack(">I", self._read(4))[0]:
+            raise WatchdogError("VNC refused the connection")
+        self._socket.sendall(b"\x01")  # shared: other viewers stay connected
+        width, height = struct.unpack(">HH", self._read(4))
+        self._read(16)
+        self._read(struct.unpack(">I", self._read(4))[0])
+        self._size = (width, height)
+        # 32-bit true colour, then encodings: raw, and DesktopSize for resolution changes
+        self._socket.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        self._socket.sendall(struct.pack(">BxHii", 2, 2, 0, -223))
+
+    def screenshot(self) -> Image.Image:
         with self._lock:
-            path = self.path.parent / f"investorcity-shot-{os.getpid()}.png"   # tmpfs, gone right after
-            path.unlink(missing_ok=True)
-            out = self._command(f"screendump {path} -f png")
-            deadline = time.monotonic() + 5
-            size = -1
-            while time.monotonic() < deadline:   # written asynchronously by some display devices
-                if path.exists() and path.stat().st_size == size and size > 0:
-                    break
-                size = path.stat().st_size if path.exists() else -1
-                time.sleep(0.05)
             try:
-                with Image.open(path) as img:
-                    return img.convert("RGB")
-            except OSError as e:
-                raise WatchdogError(f"screendump failed: {out.strip() or e}") from e
-            finally:
-                path.unlink(missing_ok=True)
+                if not self._socket:
+                    self._connect()
+                return self._frame()
+            except (OSError, WatchdogError, struct.error):
+                if self._socket:
+                    self._socket.close()
+                self._socket = None
+                raise
+
+    def _frame(self) -> Image.Image:
+        width, height = self._size
+        self._socket.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
+        while True:
+            kind = self._read(1)[0]
+            if kind == 0:
+                break
+            if kind == 3:  # clipboard text
+                self._read(3)
+                self._read(struct.unpack(">I", self._read(4))[0])
+        frame = np.zeros((height, width, 3), np.uint8)
+        for _ in range(struct.unpack(">xH", self._read(3))[0]):
+            x, y, w, h, encoding = struct.unpack(">HHHHi", self._read(12))
+            if encoding == -223:  # DesktopSize: the screen changed size
+                self._size = (w, h)
+                return self._frame()
+            pixels = np.frombuffer(self._read(w * h * 4), np.uint8).reshape(h, w, 4)
+            frame[y : y + h, x : x + w] = pixels[:, :, 2::-1]
+        return Image.fromarray(frame)
 
 
 class Guest:
-    """SSH into the Windows VM."""
+    """SSH into Windows with dockur's USERNAME / PASSWORD."""
 
     def __init__(self, host: str, user: str, password: str) -> None:
         self.host, self.user, self.password = host, user, password
         self._client: paramiko.SSHClient | None = None
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
 
     def _ssh(self) -> paramiko.SSHClient:
         with self._lock:
-            t = self._client.get_transport() if self._client else None
-            if t is None or not t.is_active():
-                c = paramiko.SSHClient()
-                c.set_missing_host_key_policy(paramiko.AutoAddPolicy())   # the VM's private network; nothing saved
+            transport = self._client.get_transport() if self._client else None
+            if not transport or not transport.is_active():
+                client = paramiko.SSHClient()
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # the VM's private network
                 try:
-                    c.connect(self.host, username=self.user, password=self.password, timeout=10, banner_timeout=20,
-                              auth_timeout=20, look_for_keys=False, allow_agent=False)
+                    client.connect(self.host, username=self.user, password=self.password, timeout=10, look_for_keys=False)
                 except (OSError, paramiko.SSHException) as e:
-                    raise AgentUnavailable(f"SSH to {self.host} failed: {e}") from e
-                c.get_transport().set_keepalive(30)
-                self._client = c
+                    raise AgentUnavailableError(f"SSH to {self.host}: {e}") from e
+                self._client = client
             return self._client
 
-    def run(self, script: str, timeout: float = 120) -> str:
-        """Runs a PowerShell script in Windows (outside the desktop session) and returns its output."""
+    def run(self, script: str) -> str:
+        """Run PowerShell in Windows, outside the desktop session."""
         encoded = base64.b64encode(script.encode("utf-16-le")).decode()
-        cmd = f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
-        _, stdout, stderr = self._ssh().exec_command(cmd, timeout=timeout)
-        out = stdout.read().decode("utf-8", "replace")
-        code = stdout.channel.recv_exit_status()
-        if code != 0:
-            raise WatchdogError(f"PowerShell in the VM failed ({code}): {stderr.read().decode('utf-8', 'replace').strip()[:500]}")
-        return out
+        _, out, err = self._ssh().exec_command(f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}", timeout=120)
+        text = out.read().decode(errors="replace")
+        if out.channel.recv_exit_status():
+            raise WatchdogError(f"PowerShell in the VM: {err.read().decode(errors='replace').strip()[:300]}")
+        return text
 
-    def put(self, data: bytes, remote: str) -> None:
-        with self._ssh().open_sftp() as sftp, sftp.open(remote, "wb") as f:
-            f.write(data)
-
-    def tunnel(self, port: int, timeout: float = 10) -> paramiko.Channel:
+    def tunnel(self, port: int) -> paramiko.Channel:
         try:
-            return self._ssh().get_transport().open_channel("direct-tcpip", ("127.0.0.1", port), ("127.0.0.1", 0), timeout=timeout)
+            return self._ssh().get_transport().open_channel("direct-tcpip", ("127.0.0.1", port), ("127.0.0.1", 0), timeout=10)
         except (OSError, paramiko.SSHException) as e:
-            raise AgentUnavailable(f"agent port {port} not reachable: {e}") from e
-
-    def close(self) -> None:
-        with self._lock:
-            if self._client:
-                self._client.close()
-                self._client = None
+            raise AgentUnavailableError(f"agent port {port}: {e}") from e
 
 
-AGENT_TASK = "InvestorCity Agent"
-AGENT_DIR = r"C:\ProgramData\InvestorCity"
-AGENT_SCRIPT = AGENT_DIR + r"\agent.ps1"
-
-# Registers the agent as a logon task in the desktop session and (re)starts it. Also retires the old PowerShell watchdog
-# ("Roblox Watchdog" task): two watchdogs must never drive the same game.
-_INSTALL = r"""
-$ErrorActionPreference = 'Stop'
+# Starts the agent in the desktop session through a one-shot task, removed right after it starts. Also retires the
+# old PowerShell watchdog's task and what version 0.1 left behind.
+_START = r"""
+Get-ScheduledTask 'Roblox Watchdog' -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
+Unregister-ScheduledTask 'InvestorCity Agent' -Confirm:$false -ErrorAction SilentlyContinue
+Remove-Item C:\ProgramData\InvestorCity -Recurse -Force -ErrorAction SilentlyContinue
+Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
 $user = "$env:USERDOMAIN\$env:USERNAME"
-$old = Get-ScheduledTask -TaskName 'Roblox Watchdog' -ErrorAction SilentlyContinue
-if ($old -and $old.State -ne 'Disabled') { $old | Disable-ScheduledTask | Out-Null; 'retired the old Roblox Watchdog task' }
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'RobloxWatchdog\.ps1' -or $_.CommandLine -match 'InvestorCity\\agent\.ps1' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-$a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "__SCRIPT__" -Port __PORT__'
-$t = New-ScheduledTaskTrigger -AtLogOn -User $user
-$p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName '__TASK__' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
-Start-ScheduledTask -TaskName '__TASK__'
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument '{argument}'
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask InvestorCity -Action $action -Principal $principal -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0) -Force | Out-Null
+Start-ScheduledTask InvestorCity
+Start-Sleep -Seconds 3
+Unregister-ScheduledTask InvestorCity -Confirm:$false
 """
 
 
-def _agent_source(port: int) -> tuple[str, str]:
-    text = resources.files("investorcity").joinpath("agent.ps1").read_text(encoding="utf-8")
-    version = f"{__version__}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
-    return text.replace("__VERSION__", version).replace("param([int]$Port = 47001)", f"param([int]$Port = {port})"), version
-
-
 class Agent:
+    """agent.ps1, running from memory in the desktop session: window, input, Roblox's process, log and settings.
+    Reached through an SSH tunnel to its port on the VM's 127.0.0.1."""
+
     def __init__(self, guest: Guest, port: int) -> None:
         self.guest, self.port = guest, port
-        self.script, self.version = _agent_source(port)
+        script = resources.files(__package__).joinpath("agent.ps1").read_text(encoding="utf-8")
+        self.version = hashlib.sha256(script.encode()).hexdigest()[:12]
+        self._script = script.replace("__VERSION__", self.version)
         self._lock = threading.Lock()
 
-    def request(self, cmd: str, timeout: float = 30, **args: Any) -> dict[str, Any]:
+    def __call__(self, command: str, timeout: float = 30, **args: Any) -> dict[str, Any]:
         with self._lock:
-            chan = self.guest.tunnel(self.port)
+            channel = self.guest.tunnel(self.port)
             try:
-                chan.settimeout(timeout)
-                chan.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
+                channel.settimeout(timeout)
+                channel.sendall(json.dumps({"cmd": command, **args}).encode() + b"\n")
                 data = b""
-                while not data.endswith(b"\n"):
-                    chunk = chan.recv(65536)
-                    if not chunk:
-                        break
+                while not data.endswith(b"\n") and (chunk := channel.recv(65536)):
                     data += chunk
             except (OSError, paramiko.SSHException) as e:
-                raise AgentUnavailable(f"agent did not answer '{cmd}': {e}") from e
+                raise AgentUnavailableError(f"agent did not answer '{command}': {e}") from e
             finally:
-                chan.close()
+                channel.close()
         if not data:
-            raise AgentUnavailable(f"agent closed the connection on '{cmd}'")
-        res = json.loads(data.decode("utf-8-sig"))
-        if not res.get("ok"):
-            raise AgentError(f"{cmd}: {res.get('error')}")
-        return res.get("data") or {}
+            raise AgentUnavailableError(f"agent closed the connection on '{command}'")
+        reply = json.loads(data)
+        if not reply["ok"]:
+            raise AgentError(f"{command}: {reply['error']}")
+        return reply.get("data") or {}
+
+    def _running(self) -> bool:
+        try:
+            return self("ping", timeout=5).get("version") == self.version
+        except AgentError:
+            return False
 
     def ensure(self) -> None:
-        """The agent runs, and it is this version (else it is installed / updated and started)."""
-        try:
-            if self.request("ping", timeout=10).get("version") == self.version:
-                return
-            log.info("Desktop agent is an older version; updating it.")
-        except (AgentUnavailable, AgentError):
-            log.info("Desktop agent not running; installing / starting it.")
-        self.guest.run(f"New-Item -ItemType Directory -Force -Path '{AGENT_DIR}' | Out-Null")
-        self.guest.put(self.script.encode("utf-8"), "/" + AGENT_SCRIPT.replace("\\", "/"))
-        out = self.guest.run(_INSTALL.replace("__SCRIPT__", AGENT_SCRIPT).replace("__PORT__", str(self.port)).replace("__TASK__", AGENT_TASK))
-        for line in out.splitlines():
-            if line.strip():
-                log.info("VM: %s", line.strip())
+        """Start this version of the agent unless it already runs."""
+        if self._running():
+            return
+        log.info("Starting the desktop agent %s.", self.version)
+        packed = base64.b64encode(gzip.compress(self._script.encode())).decode()
+        bootstrap = (
+            "$s = [IO.StreamReader]::new([IO.Compression.GZipStream]::new([IO.MemoryStream]::new("
+            f"[Convert]::FromBase64String('{packed}')), 0)).ReadToEnd(); & ([scriptblock]::Create($s)) -Port {self.port}"
+        )
+        argument = f'--headless powershell -NoProfile -ExecutionPolicy Bypass -Command "{bootstrap}"'.replace("'", "''")
+        self.guest.run(_START.replace("{port}", str(self.port)).replace("{argument}", argument))
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             time.sleep(2)
-            try:
-                if self.request("ping", timeout=5).get("version") == self.version:
-                    log.info("Desktop agent %s running.", self.version)
-                    return
-            except (AgentUnavailable, AgentError):
-                continue
-        raise AgentUnavailable("the desktop agent did not start within a minute (is the user logged in?)")
-
-
-class Vm:
-    def __init__(self, monitor_socket: Path, host: str, user: str, password: str, agent_port: int) -> None:
-        self.monitor = Monitor(monitor_socket)
-        self.guest = Guest(host, user, password)
-        self.agent = Agent(self.guest, agent_port)
+            if self._running():
+                return
+        raise AgentUnavailableError("the desktop agent did not start (is the user logged in?)")
