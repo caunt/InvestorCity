@@ -1,7 +1,8 @@
 """The hunt, run only when asked for: in every building (or one), each renter below the stars wanted for renters, or
 staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing applicants
-for as long as that takes. Applicants come to every building at once: the buildings that need someone are visited in
-turns while a visit is quicker than a list refills, else the hunt stays in one until its hire.
+for as long as that takes. Applicants come to every building at once, each list filling up while away: the buildings
+that need someone are visited in turns, one Deny All round at each, drawing on in one only while the next one's list
+is still refilling.
 
 Rentals open Tenancy (renters, Evict, "Find Renters"); shops, research facilities and venues open a dashboard (staff,
 Fire, "Recruit"). Both lead to Applicants, listed best first, where Deny All draws a new list."""
@@ -338,7 +339,6 @@ class Hunter:
     def __init__(self, game: Game) -> None:
         self.game, self.job, self.screen, self.stars = game, None, None, 6  # stars: wanted in the building at hand
         self.walk: Walk | None = None
-        self.round_trip = 0.0  # the last visit for one round of applicants, in seconds
 
     def start(self, renters: int = 6, workers: int = 5, building: int | None = None) -> dict[str, Any]:
         self.job = {
@@ -363,9 +363,9 @@ class Hunter:
         self.job = None
 
     def run(self) -> None:
-        """A first look at each building, then turns until all are done or a stop: one round of applicants at each
-        while a visit takes less than a list needs to refill, else drawing on in one building until its hire. Leaving
-        the game ends this call; the next one carries on. Visits failing in a row (a mouse held by the camera, a
+        """A first look at each building, then turns until all are done or a stop: one round of applicants at each,
+        drawing on while the next one's list is still refilling (all along when it is the last). Leaving the game ends
+        this call; the next one carries on. Visits failing in a row (a mouse held by the camera, a
         stuck screen) restart Roblox."""
 
         def check() -> None:
@@ -383,12 +383,11 @@ class Hunter:
                         self.finish("every building done")
                         return
                     number = next(iter(todo))
-                entry = todo.get(number) or {"since": time.time(), "drawn": 0, "check": True, "fails": 0}
-                others = any(n != number for n in todo)
+                entry = todo.get(number) or {"since": time.time(), "drawn": 0, "check": True, "fails": 0, "seen": 0.0}
+                after = next((e for n, e in todo.items() if n != number), None)  # the next in turn
+                until = 0.0 if job["building"] is not None else after["seen"] + job["refill"] if after else float("inf")
                 try:
-                    done = self.visit(
-                        number, entry, job["building"] is not None or (others and self.round_trip < job["refill"])
-                    )
+                    done = self.visit(number, entry, until)
                     entry["fails"] = job["failing"] = 0
                 except TaskError as e:
                     log.info("Hunt: building #%d: %s", number, e)
@@ -599,15 +598,17 @@ class Hunter:
             )
             return any(find_all(s, k.pane) for k in KINDS) and canon(name) in pane
 
-        self.screen = self.game.click(f"{name} card", picture, opened, self.screen)
+        self.screen = self.game.click(
+            f"{name} card", picture, opened, self.screen, settle=24
+        )  # "Toy Store" or "yStore"
         return name
 
     # ------------------------------------------------------------------ a building's workers
-    def visit(self, number: int, entry: dict[str, Any], once: bool) -> bool | None:
+    def visit(self, number: int, entry: dict[str, Any], until: float) -> bool | None:
         """Building #number: None past the end of the list. Its workers are looked at when entry says so (first, and
-        after a hire): True when none is below the wanted stars and no place is empty. Then applicants are drawn, one
-        round (once) or until one has the stars, who fills an empty place or replaces a worker."""
-        game, job, began, plain = self.game, self.job, time.monotonic(), once and not entry["check"]
+        after a hire): True when none is below the wanted stars and no place is empty. Then applicants are drawn, a
+        round and on until `until`, or until one has the stars, who fills an empty place or replaces a worker."""
+        game, job = self.game, self.job
         if not (name := self.open_building(number)):
             return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
@@ -618,7 +619,7 @@ class Hunter:
             lambda s: max(find_all(s, kind.pane), key=lambda b: b.cy, default=None),
             lambda s: screen_name(s) == kind.dialog,
             self.screen,
-            settle=16,
+            settle=24,
         )
         title = next(r.click[2:] for r in ROUTES if (r.source, r.target) == (kind.dialog, "Manage"))
         shut = close_x(self.screen, title)
@@ -627,7 +628,7 @@ class Hunter:
                 self.open_applicants(kind)
                 if not (base := row_number(self.screen, kind.base, kind.value)):
                     raise TaskError("the base value is unreadable")
-            if entry["check"]:  # not a plain round trip
+            if entry["check"]:  # a first look, or after a hire
                 self.screen = game.go(kind.dialog, self.screen)
                 bad, taken = self.first_below(kind, base), slots(self.screen)
                 if not bad and not (taken and taken[0] < taken[1]):
@@ -637,17 +638,16 @@ class Hunter:
             if screen_name(self.screen) != "Applicants":
                 self.open_applicants(kind)
             drawn = sum(job["applicants"].values())
-            good = self.find_applicant(kind, base, once)
+            good = self.find_applicant(kind, base, until)
             entry["drawn"] += sum(job["applicants"].values()) - drawn
+            entry["seen"] = time.time()  # its list cleared: full again in job["refill"] s
             if good:
-                plain, entry["check"] = False, True  # looked at again next time, whatever happens now
+                entry["check"] = True  # looked at again next time, whatever happens now
                 self.replace(kind, base, good, f"{name} #{number}", entry)
             return False
         finally:
             with suppress(TaskError):
                 self.leave(shut)
-                if plain:  # one round of applicants, no look at the workers, no hire
-                    self.round_trip = time.monotonic() - began
 
     def leave(self, shut: Box | None) -> None:
         """Back to the building list; from Applicants in one click, on the building's X still in view beside it."""
@@ -726,17 +726,18 @@ class Hunter:
         return None
 
     # ------------------------------------------------------------------ applicants
-    def find_applicant(self, kind: Kind, base: float, once: bool) -> Card | None:
+    def find_applicant(self, kind: Kind, base: float, until: float) -> Card | None:
         """An applicant with the wanted stars, seen on two reads. They are listed best first; while the first is below
-        the bar Deny All clears the list, but it keeps those as good as the worst staff, denied one by one. Once: one
-        round, None when the list is cleared or empty (a minute at most); otherwise no time limit."""
+        the bar Deny All clears the list, but it keeps those as good as the worst staff, denied one by one. Past
+        `until` (time.time()), None once a round is through: the list empty, cleared, or rid of the ones Deny All
+        kept (newer ones are the next round's); a minute past it at most."""
         game, job = self.game, self.job
         applicants = lambda s: sorted(cards(s, kind, base, "~^Accept$"), key=lambda c: c.value_box.cy)
         good = lambda c: c.stars is not None and c.stars >= self.stars
         counted: set[str] = set()
-        kept, fails, away = None, 0, 0
-        deadline = time.monotonic() + (60 if once else float("inf"))
-        while time.monotonic() < deadline:
+        kept, fails, away, left = None, 0, 0, None  # left: what the last Deny All kept, as listed after it
+        late, deadline = lambda: time.time() >= until, max(until, time.time()) + 60
+        while time.time() < deadline:
             away = 0 if screen_name(self.screen) == "Applicants" else away + 1
             if away > 4:
                 raise TaskError("the applicants list closed")
@@ -751,7 +752,7 @@ class Hunter:
                 if best := max(filter(good, applicants(self.screen)), key=lambda c: c.stars, default=None):
                     return best
                 continue
-            if once and not listed:
+            if late() and (not listed or (left is not None and not any(c.key in left for c in listed))):
                 return None
             try:
                 if (
@@ -760,12 +761,12 @@ class Hunter:
                     and not (kept and listed[0].same(kept))
                     and find_deny_all(self.screen)
                 ):
-                    if not (left := self.deny_all(applicants)) and once:
+                    if not (still := self.deny_all(applicants)) and late():
                         return None
-                    if not left:
+                    if not still:
                         time.sleep(1)  # the new list comes 2-4 s later
                         self.screen = game.screen()
-                    kept = left or kept
+                    kept, left = still or kept, {c.key for c in applicants(self.screen)} if still else set()
                 elif bad := next((c for c in listed if c.below(self.stars)), None):
                     self.deny(applicants, bad)
                 else:  # the list is refilling, or OCR missed: look again
