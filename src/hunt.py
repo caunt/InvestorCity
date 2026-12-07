@@ -23,7 +23,7 @@ from .screen import Box, Screen, canon, edit_distance, find_all, number, stars
 log = logging.getLogger("investorcity")
 
 DENY, DENY_ALL = r"^\W*Den[yguvj]\W*$", r"^\W*De[nmr][yguvj]\W*A[l1I|!]{2}\W*$"
-REFILL = 27  # seconds for an applicant list to fill again: ~9 places, a new applicant every ~3 s
+REFILL = 39  # seconds for an applicant list to fill again: ~9 places, ~14 new applicants a minute (measured)
 NAME = re.compile(r"^[A-Za-z][A-Za-z'\-]{2,}( [A-Za-z0-9][A-Za-z0-9'\-]*)*$")
 
 
