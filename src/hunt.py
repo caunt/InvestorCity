@@ -628,10 +628,10 @@ class Hunter:
         shut = close_x(self.screen, title)
 
         def count(roster: list[Card], base: float, taken: tuple[int, int, Box] | None) -> None:
-            """The hires it needs: workers below the stars, any not read, empty places."""
+            """The hires it needs: workers read below the stars, and empty places (one not read is not counted:
+            Ocean Crest's six renters, all on the same rent, read three)."""
             below = sum(1 for c in roster if (n := stars(c.value, base)) is not None and n < self.stars)
-            unread, empty = (max(0, taken[0] - len(roster)), max(0, taken[1] - taken[0])) if taken else (0, 0)
-            entry["need"], entry["check"] = below + unread + empty, False
+            entry["need"], entry["check"] = below + (max(0, taken[1] - taken[0]) if taken else 0), False
 
         try:
             if entry["check"]:  # a first look: who works there
