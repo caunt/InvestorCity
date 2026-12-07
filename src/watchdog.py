@@ -1,331 +1,295 @@
-"""The watchdog: keeps one Roblox client in the game, unattended.
+"""Keeps one Roblox client in the game.
 
-  * Follows the newest Roblox Player log (through the desktop agent).
-  * Disconnected and not back in a game within 3 min -> closes Roblox and starts the experience fresh, which picks any
-    live server (clicking Retry can't recover when Roblox shuts a server down: it retries the dead server forever).
-  * "Joined from another device" -> closes Roblox and reconnects after 1 min; kicked again within 1 min of
-    reconnecting -> waits 1 hour.
-  * Roblox not running, stuck joining, or its log silent for 15 min -> restart. Failed restarts back off
-    (0, 2, 5, 10, 20, 30 min) so a Roblox outage is not hammered.
-  * In-game tasks, each isolated (one failing never skips the next; 3 failures in a row -> Roblox restarted for a clean
-    screen, at most once per task every 6 h, else that task rests an hour):
-      after each join (25 s, 1 min, 2 min): clear popups;
-      every ~10 min: clear popups, use ONE Income Boost from stock, an anti-idle right-click;
-      a workers run / the endless hunt, when asked for (through the API).
+Follows Roblox's log through the desktop agent. Disconnected and not back within 3 min: Roblox restarts and joins any
+live server (Retry can't recover a server Roblox shut down). Another device took the account: reconnect after a
+minute, or after an hour if it happens again right away. Not running, stuck joining, or silent for 15 min: restart,
+backing off 0-30 min between failed launches. In the game: popups after joining; every ~10 min popups, an income
+boost and an anti-idle click; and a workers run when one is asked for.
 """
 
-from __future__ import annotations
-
-import logging
 import random
+import re
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .config import Settings
-from .errors import AgentError, AgentUnavailable, Interrupted, SafetyStop, WatchdogError
-from .events import MIN_TIME, GameState, apply_events, now
-from .game import Game, Window
-from .store import WORKERS_REQUEST, Store
-from .vm import Vm
-from .workers import Workers
+from .errors import AgentError, SafetyStopError, TaskInterruptedError, WatchdogError
+from .game import Game, now
+from .logs import log
+from .vm import Agent
+from .workers import Hunter
 
-log = logging.getLogger("investorcity")
+EVENT = re.compile(
+    r"^(?P<time>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z).*?"
+    r"(?:(?P<join>! Joining game)|(?P<joined>Connection accepted from)"
+    r"|Client has been disconnected with reason: ?(?P<reason>.*)|(?P<code>Disconnect code: \d+))"
+)
+OTHER_DEVICE = re.compile(r"another device|different device|already playing", re.IGNORECASE)
+NEVER = datetime.min.replace(tzinfo=UTC)
 
 
 @dataclass
 class Task:
     name: str
-    on: str   # Joined, AntiIdle, IdleRetry
     run: Callable[[], None]
     when: Callable[[], bool] = lambda: True
-    never_rest: bool = False   # the anti-idle click must never stop
     fails: int = 0
-    rest_until: datetime = MIN_TIME
-    reset_at: datetime = MIN_TIME
+    rest_until: datetime = NEVER
+    restarted_at: datetime = NEVER
 
 
 @dataclass
-class Placement:
-    """The Roblox window as it last was in game (written into Roblox's settings before a launch)."""
+class State:
+    name: str = "Unknown"  # Launching, Joining, InGame, Disconnected, Paused, Waiting
+    since: datetime = field(default_factory=now)
+    reason: str = ""
+    attempts: int = 0
+    next_launch: datetime = NEVER
+    paused_until: datetime = NEVER
+    kicked_at: datetime | None = None
+    joined_at: datetime = NEVER
+    log_path: str = ""
+    log_pos: int = 0
+    growth: deque[tuple[datetime, int]] = field(default_factory=deque)
+    last_growth: datetime = field(default_factory=now)
+    popups_due: list[datetime] = field(default_factory=list)
+    next_tick: datetime = NEVER
+    assumed: bool = False
 
-    max: bool
-    x: int = 0
-    y: int = 0
-    w: int = 0
-    h: int = 0
+    def set(self, name: str, reason: str = "", since: datetime | None = None, quiet: bool = False) -> None:
+        if not quiet and (name, reason) != (self.name, self.reason):
+            log.info("State: %s%s", name, f" ({reason})" if reason else "")
+        self.name, self.reason, self.since = name, reason, since or now()
 
-
-@dataclass
-class Status:
-    started: datetime = field(default_factory=now)
-    last_loop: datetime | None = None
-    vm: str = "starting"
-    roblox_pid: int = 0
-    last_error: str = ""
+    def log_bytes(self, minutes: float) -> int:
+        """In a game Roblox logs ~40 KB a minute, on an error screen under 1 KB."""
+        return sum(n for t, n in self.growth if t >= now() - timedelta(minutes=minutes))
 
 
 class Watchdog:
-    def __init__(self, cfg: Settings, store: Store, vm: Vm) -> None:
-        self.cfg, self.store, self.vm = cfg, store, vm
-        self.st = GameState(next_anti_idle=now() + timedelta(minutes=cfg.anti_idle_min))
-        self.game = Game(cfg, vm, store, self.st)
-        self.game.in_game_check = self.assert_in_game
-        self.workers = Workers(self.game, store, cfg)
-        self.placement: Placement | None = None
-        self.status = Status()
-        self.relaunch_requested: str | None = None
-        self._log_checked = 0.0
-        self.tasks = [
-            Task("Popups", "Joined", self.game.clear_popups_now),
-            Task("Popups", "AntiIdle", self.game.clear_popups_now),
-            Task("Income boost", "AntiIdle", self.game.income_boost, when=lambda: cfg.use_income_boosts and now() >= self.st.boost_empty_until),
-            Task("Anti-idle", "AntiIdle", self.game.anti_idle, never_rest=True),
-            Task("Anti-idle", "IdleRetry", self.game.anti_idle, never_rest=True),   # the click alone, again
-        ]
+    def __init__(self, cfg: Settings, agent: Agent, game: Game) -> None:
+        self.cfg, self.agent, self.game = cfg, agent, game
+        self.state = State(next_tick=now() + timedelta(minutes=cfg.anti_idle_min))
+        self.hunter = Hunter(game)
+        self.tasks_paused_until: datetime | None = None
+        self.placement: dict[str, Any] | None = None
+        self.relaunch: str | None = None
+        self._log_read = 0.0
+        game.check_in_game = self.check_in_game
+        popups = Task("popups", game.clear_popups_now)
+        self.tasks = {
+            "joined": [popups],
+            "tick": [
+                popups,
+                Task(
+                    "income boost", game.income_boost, lambda: cfg.use_income_boosts and now() >= game.boost_empty_until
+                ),
+                Task("anti-idle", game.anti_idle),
+            ],
+            "idle": [Task("anti-idle", game.anti_idle)],
+        }
 
-    # ------------------------------------------------------------------ the Roblox log
-    def _apply(self, lines: list[str], quiet: bool = False) -> None:
-        apply_events(self.st, lines, retry_min=self.cfg.other_device_retry_min, recheck_sec=self.cfg.other_device_recheck_sec,
-                     pause_min=self.cfg.other_device_pause_min, quiet=quiet)
+    # ------------------------------------------------------------------ Roblox's log
+    def apply(self, lines: list[str], quiet: bool = False) -> None:
+        st, cfg = self.state, self.cfg
+        for line in lines:
+            event = EVENT.match(line)
+            if not event:
+                continue
+            at = min(datetime.fromisoformat(event["time"].replace("Z", "+00:00")), now())
+            if event["join"]:
+                st.set("Joining", since=at, quiet=quiet)
+            elif event["joined"]:
+                st.attempts, st.assumed, st.joined_at = 0, False, at
+                st.popups_due = [
+                    now() + timedelta(seconds=s) for s in (25, 60, 120)
+                ]  # Offline Earnings comes after joining
+                st.set("InGame", since=at, quiet=quiet)
+            elif event["reason"] is not None and OTHER_DEVICE.search(event["reason"]):
+                if st.name == "Paused":
+                    continue  # each kick is logged twice
+                again = st.kicked_at and (
+                    st.joined_at < st.kicked_at or (at - st.joined_at).total_seconds() <= cfg.other_device_recheck_sec
+                )
+                wait = cfg.other_device_pause_min if again else cfg.other_device_retry_min
+                st.kicked_at = None if again else at
+                st.paused_until = at + timedelta(minutes=wait)
+                st.set("Paused", f"another device has the account; back in {wait:g} min", at, quiet)
+            elif st.name not in {"Paused", "Disconnected"}:
+                st.set(
+                    "Disconnected", (event["code"] if event["reason"] is None else event["reason"]).strip(), at, quiet
+                )
 
     def read_log(self) -> None:
-        d = self.vm.agent.request("log", path=self.st.log_path or "", pos=self.st.log_pos)
-        if not d.get("path"):
+        entry = self.agent("log", path=self.state.log_path, pos=self.state.log_pos)
+        if not entry.get("path"):
             return
-        if d["path"] != self.st.log_path:
-            log.info("Following %s", d.get("name"))
-        self.st.log_path, self.st.log_pos = d["path"], int(d.get("pos") or 0)
-        if int(d.get("grown") or 0) > 0:
-            self.st.grew(int(d["grown"]))
-        if d.get("lines"):
-            self._apply(list(d["lines"]))
+        if entry["path"] != self.state.log_path:
+            log.info("Following %s", entry["name"])
+        self.state.log_path, self.state.log_pos = entry["path"], entry["pos"]
+        if entry["grown"]:
+            self.state.last_growth = now()
+            self.state.growth.append((now(), entry["grown"]))
+            while self.state.growth[0][0] < now() - timedelta(minutes=self.cfg.log_silence_min):
+                self.state.growth.popleft()
+        self.apply(entry["lines"])
 
-    def assert_in_game(self) -> None:
-        """Between screen reads of a task: if the game was left (kicked, disconnected, server shut down), the task stops
-        right there and the main loop's reconnect rules take over. A pause asked for meanwhile stops it too."""
-        if time.monotonic() - self._log_checked >= 3:
-            self._log_checked = time.monotonic()
+    def check_in_game(self) -> None:
+        """Between a task's reads: leaving the game or a pause stops the task at once."""
+        if time.monotonic() - self._log_read >= 3:
+            self._log_read = time.monotonic()
             self.read_log()
-        if self.st.state != "InGame":
-            raise Interrupted(f"the game is now {self.st.state}{f' ({self.st.reason})' if self.st.reason else ''}.")
-        paused = self.store.paused_until()
-        if paused:
-            raise Interrupted(f"in-game tasks were paused (until {paused:%H:%M} UTC).")
+        if self.state.name != "InGame":
+            raise TaskInterruptedError(f"the game is now {self.state.name}")
+        if self.tasks_paused_until and self.tasks_paused_until > now():
+            raise TaskInterruptedError("in-game tasks were paused")
 
     # ------------------------------------------------------------------ Roblox
-    def processes(self) -> list[dict[str, Any]]:
-        items = self.vm.agent.request("procs").get("items") or []
-        return sorted(items, key=lambda p: not p.get("window"))
+    def launch(self, why: str) -> None:
+        self.agent("stop")
+        settings = self.agent("settings", **self.cfg.roblox, placement=self.placement).get("message")
+        if settings:
+            log.info(settings)
+        self.state.attempts += 1
+        self.state.growth.clear()
+        self.state.last_growth = now()
+        self.state.set("Launching")
+        link = ("roblox://experiences/start?placeId={}", "roblox://placeId={}")[
+            (self.state.attempts - 1) % 2
+        ]  # alternate if failing
+        if self.state.attempts >= 4:
+            log.info("WARNING: launches keep failing. Is Roblox signed in?")
+        log.info("Launching Roblox (attempt %d; %s).", self.state.attempts, why)
+        self.agent("launch", uri=link.format(self.cfg.place_id))
 
-    def stop_roblox(self) -> None:
-        self.vm.agent.request("stop")
+    def restart(self, why: str) -> None:
+        self.agent("stop")
+        delay = self.cfg.backoff_min[min(self.state.attempts, len(self.cfg.backoff_min) - 1)]
+        self.state.next_launch = now() + timedelta(minutes=delay)
+        self.state.set("Waiting", why)
 
-    def remember_placement(self) -> None:
-        """Roblox saves its window size only when it closes normally; the watchdog closes it by force. So the window's
-        placement in game is remembered here (the watchdog never chooses a size: it keeps what the window had)."""
-        try:
-            win = Window.from_agent(self.vm.agent.request("window"))
-        except (AgentError, AgentUnavailable):
-            return
-        if win is None or win.iconic:
-            return   # minimized: keep the last one
-        if win.zoomed:
-            self.placement = Placement(True)
-        elif win.right - win.left >= 300 and win.bottom - win.top >= 200:
-            self.placement = Placement(False, win.left, win.top, win.right - win.left, win.bottom - win.top)
-
-    def start_roblox(self, why: str) -> None:
-        self.stop_roblox()
-        try:
-            pl = self.placement
-            msg = self.vm.agent.request("settings", fps=self.cfg.roblox_fps_cap, quality=self.cfg.roblox_quality, volume=self.cfg.roblox_volume,
-                                        placement=pl.__dict__ if pl else None).get("message")
-            if msg:
-                log.info(msg)
-        except AgentError as e:
-            log.info("Could not update Roblox settings: %s", e)
-        self.st.attempt += 1
-        self.st.last_growth = now()
-        self.st.set("Launching", now())   # first: if the launch fails, the join timeout + backoff still apply
-        # the documented deep link first; if launches keep failing, alternate with the older form
-        forms = ("roblox://experiences/start?placeId={0}", "roblox://placeId={0}")
-        uri = forms[(self.st.attempt - 1) % len(forms)].format(self.cfg.place_id)
-        if self.st.attempt >= 4:
-            log.info("WARNING: several launches in a row did not reach a game. Is Roblox logged in? A Roblox update may have changed its links or logs.")
-        exe = self.vm.agent.request("launch", uri=uri).get("exe")
-        log.info("Launching Roblox (attempt %d; %s): %s %s", self.st.attempt, why, exe, uri)
-
-    def request_relaunch(self, why: str) -> None:
-        self.stop_roblox()
-        delay = self.cfg.backoff_min[min(self.st.attempt, len(self.cfg.backoff_min) - 1)]
-        self.st.next_launch = now() + timedelta(minutes=delay)
-        self.st.set("Waiting", now(), why)
-        if delay > 0:
-            log.info("Next launch in %g min.", delay)
+    def remember_window(self) -> None:
+        """Roblox saves its window size only when closed normally: keep it for the next launch."""
+        window = self.agent("window")
+        if window.get("found") and not window["iconic"]:
+            width, height = window["right"] - window["left"], window["bottom"] - window["top"]
+            self.placement = {"max": window["zoomed"], "x": window["left"], "y": window["top"], "w": width, "h": height}
 
     # ------------------------------------------------------------------ in-game tasks
-    def run_tasks(self, on: str) -> None:
-        paused = self.store.paused_until()
-        if paused:
-            log.info("In-game tasks paused (until %s UTC); skipping this round.", f"{paused:%H:%M}")
+    def run_tasks(self, when: str) -> None:
+        """Each task on its own: one failing never skips the next. Three failures in a row restart Roblox for a clean
+        screen (at most every 6 h per task), else the task rests an hour."""
+        if self.tasks_paused_until and self.tasks_paused_until > now():
             return
-        for task in [t for t in self.tasks if t.on == on]:
-            if self.st.state != "InGame":
-                log.info("In-game tasks stopped: the game is now %s.", self.st.state)
+        for task in self.tasks[when]:
+            if self.state.name != "InGame":
                 return
             if now() < task.rest_until or not task.when():
                 continue
             try:
                 task.run()
                 task.fails = 0
-            except Interrupted as e:
-                log.info("In-game tasks stopped: %s", str(e).removeprefix("INTERRUPTED: "))
+            except TaskInterruptedError as e:
+                log.info("Tasks stopped: %s", e)
                 return
-            except SafetyStop as e:
-                log.info("%s: %s", task.name, e)   # not counted: clicks are already locked
-            except WatchdogError as e:
+            except SafetyStopError as e:
                 log.info("%s: %s", task.name, e)
+            except WatchdogError as e:
+                log.info("%s failed: %s", task.name, e)
                 task.fails += 1
-                if task.fails >= 3 and not task.never_rest:
+                if task.fails >= 3 and task.name != "anti-idle":
                     task.fails = 0
-                    if now() - task.reset_at >= timedelta(hours=6):
-                        task.reset_at = now()
-                        log.info("%s failed 3 times in a row; restarting Roblox to get a clean screen.", task.name)
-                        self.request_relaunch(f"{task.name} kept failing")
+                    if now() - task.restarted_at >= timedelta(hours=6):
+                        task.restarted_at = now()
+                        self.restart(f"{task.name} kept failing")
                         return
                     task.rest_until = now() + timedelta(hours=1)
-                    log.info("%s failed 3 times in a row again after a restart; resting for an hour.", task.name)
 
     # ------------------------------------------------------------------ the loop
     def connect(self) -> None:
-        """Waits for Windows and the desktop agent (minutes, while a fresh Windows installs)."""
-        said = 0.0
         while True:
             try:
-                self.vm.agent.ensure()
-                self.status.vm = "ready"
-                return
+                self.agent.ensure()
             except WatchdogError as e:
-                self.status.vm = f"waiting: {e}"
-                if time.monotonic() - said > 600:
-                    log.info("Waiting for Windows / the desktop agent: %s", e)
-                    said = time.monotonic()
-                time.sleep(15)
-
-    def initialize(self) -> None:
-        d = self.vm.agent.request("logtail")
-        if d.get("path"):
-            self._apply(list(d.get("lines") or []), quiet=True)
-            self.st.log_path, self.st.log_pos = d["path"], int(d.get("length") or 0)
-            log.info("Current Roblox log %s: last state %s since %s UTC %s", d.get("name"), self.st.state, f"{self.st.since:%Y-%m-%d %H:%M}", self.st.reason)
+                log.info("Waiting for Windows: %s", e)
+                time.sleep(30)
+            else:
+                return
 
     def run(self) -> None:
-        log.info("Watchdog started (place %d).", self.cfg.place_id)
+        log.info("Watchdog started for place %d.", self.cfg.place_id)
         self.connect()
-        self.initialize()
+        tail = self.agent("logtail")
+        if tail.get("path"):
+            self.apply(tail["lines"], quiet=True)
+            self.state.log_path, self.state.log_pos = tail["path"], tail["length"]
+            log.info("Roblox log %s: %s since %s.", tail["name"], self.state.name, f"{self.state.since:%Y-%m-%d %H:%M}")
         while True:
-            self.status.last_loop = now()
             try:
                 self.tick()
-                self.status.last_error = ""
-            except (AgentUnavailable, AgentError) as e:
-                self.status.last_error = str(e)
+            except AgentError as e:
                 log.info("ERROR: %s", e)
-                self.connect()   # Windows restarted, agent died: wait for it, then carry on
-            except Exception as e:   # one bad round must not end the watchdog
-                self.status.last_error = str(e)
-                log.exception("ERROR: %s", e)
+                self.connect()
+            except Exception:
+                log.exception("ERROR")
             time.sleep(self.cfg.poll_seconds)
 
     def tick(self) -> None:
         self.read_log()
-        t = now()
-        procs = self.processes()
-        proc = procs[0] if procs else None
-        self.status.roblox_pid = int(proc["pid"]) if proc else 0
-        st = self.st
-        elapsed = (t - st.since).total_seconds() / 60
-        silent = (t - st.last_growth).total_seconds() / 60 > self.cfg.log_silence_min
-        if st.state == "InGame" and proc:
-            self.remember_placement()
-        if self.relaunch_requested:
-            why, self.relaunch_requested = self.relaunch_requested, None
-            self.start_roblox(why)
-            return
-        match st.state:
-            case "Paused":
-                if t < st.pause_until:
-                    if proc:
-                        log.info("Another device is using the account. Roblox closed until %s UTC.", f"{st.pause_until:%H:%M}")
-                        self.stop_roblox()
-                else:
-                    self.start_roblox("pause over")
-            case "Waiting":
-                if t >= st.next_launch:
-                    self.start_roblox(st.reason)
-            case "Launching":
-                if elapsed > self.cfg.join_timeout_min:
-                    self.request_relaunch(f"no game joined within {self.cfg.join_timeout_min:g} min of launch")
-            case "Joining":
-                if not proc:
-                    self.request_relaunch("Roblox closed while joining")
-                elif elapsed > self.cfg.join_timeout_min:
-                    if st.recent_log_bytes(self.cfg.join_timeout_min) >= 150 * 1024:
-                        # logging at in-game volume but no "Connection accepted": Roblox probably reworded its log
-                        log.info('WARNING: no "Connection accepted" line, but Roblox is logging like it is in a game. Treating it as in game.')
-                        st.assumed = True
-                        st.set("InGame", t, "assumed from log activity")
-                    else:
-                        self.request_relaunch(f"join did not complete within {self.cfg.join_timeout_min:g} min")
-            case "Disconnected":
-                if not proc:
-                    self.request_relaunch(f"Roblox closed after disconnect: {st.reason}")
-                elif elapsed > self.cfg.reconnect_grace_min:
-                    self.request_relaunch(f"disconnected: {st.reason}")
-            case "InGame":
-                if not proc:
-                    self.request_relaunch("Roblox closed or crashed")
-                elif silent:
-                    self.request_relaunch(f"Roblox log silent for {self.cfg.log_silence_min:g} min (hung?)")
-                elif st.assumed and elapsed > 10 and st.recent_log_bytes(10) < 50 * 1024:
-                    self.request_relaunch("log activity dropped to error-screen level")
-                elif self.cfg.anti_idle_min > 0 and t >= st.next_anti_idle:
-                    self.run_tasks("AntiIdle")   # popups, one Income Boost, the anti-idle click
-                    st.next_anti_idle = now() + timedelta(minutes=self.cfg.anti_idle_min, seconds=random.randint(0, 59))
-                elif st.idle_retry_at and t >= st.idle_retry_at:
-                    st.idle_retry_at = None
-                    self.run_tasks("IdleRetry")   # the anti-idle click alone (the tick found no clear spot)
-                elif st.collect_due and t >= st.collect_due[0]:
-                    st.collect_due.pop(0)
-                    self.run_tasks("Joined")   # popups (Offline Earnings) after joining
-                elif self.store.exists(WORKERS_REQUEST) and not self.store.paused_until():
-                    # last in line, so the tasks above still get their turn between the calls of the endless hunt
-                    self.workers.handle()
-                    if not self.store.exists(WORKERS_REQUEST):
-                        st.next_anti_idle = now()   # a run ended: anti-idle tick right after
-            case _:
-                if not proc:
-                    self.request_relaunch("Roblox not running")
-                elif elapsed > self.cfg.join_timeout_min:
-                    self.request_relaunch("Roblox running but not in a game")
+        st, cfg, t = self.state, self.cfg, now()
+        running = self.agent("running")["count"] > 0
+        minutes = (t - st.since).total_seconds() / 60
+        if self.relaunch:
+            why, self.relaunch = self.relaunch, None
+            self.launch(why)
+        elif st.name == "Paused":
+            if t >= st.paused_until:
+                self.launch("pause over")
+            elif running:
+                self.agent("stop")
+        elif st.name == "Waiting":
+            if t >= st.next_launch:
+                self.launch(st.reason)
+        elif st.name == "Launching":
+            if minutes > cfg.join_timeout_min:
+                self.restart("no game joined after launch")
+        elif st.name == "Joining":
+            if not running:
+                self.restart("Roblox closed while joining")
+            elif minutes > cfg.join_timeout_min and st.log_bytes(cfg.join_timeout_min) >= 150_000:
+                st.assumed = True  # logging like a game, but no "Connection accepted": Roblox reworded its log
+                st.set("InGame", "assumed from log volume")
+            elif minutes > cfg.join_timeout_min:
+                self.restart("joining did not finish")
+        elif st.name == "Disconnected":
+            if not running or minutes > cfg.reconnect_grace_min:
+                self.restart(f"disconnected: {st.reason}")
+        elif st.name == "InGame":
+            self.in_game(running, minutes)
+        elif not running or minutes > cfg.join_timeout_min:
+            self.restart("Roblox not in a game")
 
-    # ------------------------------------------------------------------ for the API
-    def snapshot(self) -> dict[str, Any]:
-        st = self.st
-        req = self.store.read(WORKERS_REQUEST)
-        paused = self.store.paused_until()
-        lock = self.store.click_lock_until()
-        return {
-            "state": st.state, "since": st.since.isoformat(), "reason": st.reason, "attempt": st.attempt,
-            "vm": self.status.vm, "roblox_pid": self.status.roblox_pid, "log": st.log_path,
-            "last_loop": self.status.last_loop.isoformat() if self.status.last_loop else None,
-            "last_error": self.status.last_error,
-            "tasks_paused_until": paused.isoformat() if paused else None,
-            "clicks_locked_until": lock.isoformat() if lock else None,
-            "next_anti_idle": st.next_anti_idle.isoformat(),
-            "placement": self.placement.__dict__ if self.placement else None,
-            "workers": req,
-        }
+    def in_game(self, running: bool, minutes: float) -> None:
+        st, t = self.state, now()
+        if not running:
+            self.restart("Roblox closed")
+        elif t - st.last_growth > timedelta(minutes=self.cfg.log_silence_min):
+            self.restart("Roblox's log went silent (hung?)")
+        elif st.assumed and minutes > 10 and st.log_bytes(10) < 50_000:
+            self.restart("log activity at error-screen level")
+        else:
+            self.remember_window()
+            if self.cfg.anti_idle_min and t >= st.next_tick:
+                self.run_tasks("tick")
+                st.next_tick = now() + timedelta(minutes=self.cfg.anti_idle_min, seconds=random.randint(0, 59))
+            elif self.game.idle_retry_at and t >= self.game.idle_retry_at:
+                self.run_tasks("idle")
+            elif st.popups_due and t >= st.popups_due[0]:
+                st.popups_due.pop(0)
+                self.run_tasks("joined")
+            elif self.hunter.due() and not (self.tasks_paused_until and self.tasks_paused_until > t):
+                self.hunter.step()  # last, so the tasks above get their turn between buildings

@@ -104,7 +104,7 @@ def _label(screen: Screen, label: str) -> list[Box]:
     found = []
     for line in screen.lines:
         words = [canon(w.text) for w in line.words]
-        real = [i for i, w in enumerate(words) if w]   # icons read as punctuation are not words
+        real = [i for i, w in enumerate(words) if w]  # icons read as punctuation are not words
         if not real:
             continue
         for i in real:
@@ -115,7 +115,11 @@ def _label(screen: Screen, label: str) -> list[Box]:
                 run += words[j]
                 if len(run) > len(want) + slack:
                     break
-                if (not at_end or j >= real[-1]) and len(run) >= len(want) - slack and edit_distance(run, want) <= slack:
+                if (
+                    (not at_end or j >= real[-1])
+                    and len(run) >= len(want) - slack
+                    and edit_distance(run, want) <= slack
+                ):
                     found.append(around(line.words[i : j + 1]))
                     break
     return found
@@ -124,7 +128,7 @@ def _label(screen: Screen, label: str) -> list[Box]:
 def _regex(screen: Screen, pattern: str) -> list[Box]:
     found = []
     for line in screen.lines:
-        for match in re.finditer(pattern, line.text, re.I):
+        for match in re.finditer(pattern, line.text, re.IGNORECASE):
             pos, hit = 0, []
             for word in line.words:
                 if pos + len(word.text) > match.start() and pos < max(match.end(), match.start() + 1):
@@ -140,8 +144,15 @@ def find_all(screen: Screen, target: str) -> list[Box]:
     found = _label(screen, target) if target.startswith("~") else _regex(screen, target)
     kept: list[Box] = []
     for b in found:
-        if not any(k.overlaps(b) or (canon(k.text) == canon(b.text) and abs(k.cx - b.cx) <= 0.5 * max(k.w, b.w)
-                                     and abs(k.cy - b.cy) <= max(k.h, b.h)) for k in kept):
+        if not any(
+            k.overlaps(b)
+            or (
+                canon(k.text) == canon(b.text)
+                and abs(k.cx - b.cx) <= 0.5 * max(k.w, b.w)
+                and abs(k.cy - b.cy) <= max(k.h, b.h)
+            )
+            for k in kept
+        ):
             kept.append(b)
     return kept
 
@@ -150,15 +161,16 @@ def has(screen: Screen, target: str) -> bool:
     return bool(find_all(screen, target))
 
 
-def find(screen: Screen, target: str, near: str | Sequence[str] | Box | None = None,
-         relation: Relation = "near") -> Box | None:
+def find(
+    screen: Screen, target: str, near: str | Sequence[str] | Box | None = None, relation: Relation = "near"
+) -> Box | None:
     """Exactly one match, or the one standing in `relation` to an anchor: a box, or the first of some targets that is
     on screen exactly once. Several matches without an anchor are an error, never a guess."""
     matches = find_all(screen, target)
     if not matches:
         return None
     anchor = near if isinstance(near, Box) else None
-    if isinstance(near, (str, list, tuple)):
+    if isinstance(near, str | list | tuple):
         ambiguous = []
         for name in [near] if isinstance(near, str) else near:
             hits = find_all(screen, name)
@@ -177,7 +189,7 @@ def find(screen: Screen, target: str, near: str | Sequence[str] | Box | None = N
         return matches[0]
     a = anchor
     fits = {
-        "near": lambda b: True,
+        "near": lambda _: True,
         "row": lambda b: abs(b.cy - a.cy) <= max(b.h, a.h),
         "column": lambda b: abs(b.x - a.x) <= max(b.h, a.h),
         "above": lambda b: b.bottom <= a.y + 2 and a.y - b.bottom <= 3 * a.h and b.x < a.right and b.right > a.x,

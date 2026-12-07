@@ -115,13 +115,6 @@ function Send-Wheel([int]$X, [int]$Y, [int]$Delta) {
     Start-Sleep -Milliseconds 700
 }
 
-function Hide-Windows([string]$Name) {   # by process name, or by window title
-    $windows = @(Get-Process $Name -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | ForEach-Object MainWindowHandle)
-    $windows += @([IC.W]::FindWindow($null, $Name) | Where-Object { $_ -ne 0 })
-    $windows | Select-Object -Unique | ForEach-Object { [IC.W]::ShowWindow($_, 6) | Out-Null }
-    @($windows | Select-Object -Unique).Count
-}
-
 function Send-Key([byte]$Vk, [byte]$Scan) {   # Roblox reads scan codes
     Wait-RunDialog
     [IC.W]::keybd_event($Vk, $Scan, 0, 0); Start-Sleep -Milliseconds 150
@@ -211,7 +204,6 @@ function Invoke-Request($r) {
         'settings' { @{ message = Set-RobloxSettings $r } }
         'log'      { Read-RobloxLog $r.path $r.pos }
         'logtail'  { Read-RobloxLogTail }
-        'minimize' { @{ count = Hide-Windows $r.name } }
         default    { throw "unknown command '$($r.cmd)'" }
     }
 }

@@ -31,4 +31,8 @@ ignore = [
     "BLE001",                                            # the main loop must survive any error
     "S311",                                              # random is not used for security
     "ANN401",                                            # JSON data is Any
+    "E731",                                              # one-line predicates stay lambdas
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"src/vm.py" = ["E501"]  # embedded PowerShell

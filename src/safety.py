@@ -57,7 +57,9 @@ def check_click(screen: Screen, box: Box, what: str, locked_until: datetime | No
     elif any(box.text and canon(box.text) == canon(word) for word in NEVER_CLICK):
         reason = f"'{box.text}' is never clicked"
     else:
-        dangers = [(b, 10) for word in NEVER_CLICK for b in find_all(screen, f"~{word}$")] + [(b, 6) for b in prices(screen)]
+        dangers = [(b, 10) for word in NEVER_CLICK for b in find_all(screen, f"~{word}$")] + [
+            (b, 6) for b in prices(screen)
+        ]
         near = next((b for b, margin in dangers if b.contains(box.cx, box.cy, max(margin, b.h))), None)
         if near:
             reason = f"'{what}' is on or next to '{near.text}'"

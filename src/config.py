@@ -22,9 +22,8 @@ class Settings:
     state_dir: Path = Path("/storage/investorcity")
     vm_host: str = "172.30.0.2"
     vm_user: str = "Docker"
-    vm_password: str = ""
+    vm_password: str = "admin"  # noqa: S105 -- dockur's default
     agent_port: int = 47001
-    monitor_socket: Path = Path("/run/shm/monitor.sock")
     api_port: int = 8080
     api_token: str = ""
     ocr_threads: int = 4
@@ -52,7 +51,7 @@ class Settings:
             state_dir=Path(_env("STATE_DIR", str(cls.state_dir))),
             vm_host=_vm_host(),
             vm_user=_env("USERNAME", cls.vm_user),
-            vm_password=os.environ.get("PASSWORD", ""),
+            vm_password=_env("PASSWORD", cls.vm_password),
             api_port=int(_env("API_PORT", str(cls.api_port))),
             api_token=_env("API_TOKEN", ""),
             ocr_threads=int(_env("OCR_THREADS", str(cls.ocr_threads))),

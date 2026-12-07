@@ -100,9 +100,11 @@ class Guest:
             transport = self._client.get_transport() if self._client else None
             if not transport or not transport.is_active():
                 client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # the VM's private network
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507 -- the VM's private network
                 try:
-                    client.connect(self.host, username=self.user, password=self.password, timeout=10, look_for_keys=False)
+                    client.connect(
+                        self.host, username=self.user, password=self.password, timeout=10, look_for_keys=False
+                    )
                 except (OSError, paramiko.SSHException) as e:
                     raise AgentUnavailableError(f"SSH to {self.host}: {e}") from e
                 self._client = client
@@ -111,7 +113,9 @@ class Guest:
     def run(self, script: str) -> str:
         """Run PowerShell in Windows, outside the desktop session."""
         encoded = base64.b64encode(script.encode("utf-16-le")).decode()
-        _, out, err = self._ssh().exec_command(f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}", timeout=120)
+        _, out, err = self._ssh().exec_command(
+            f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}", timeout=120
+        )
         text = out.read().decode(errors="replace")
         if out.channel.recv_exit_status():
             raise WatchdogError(f"PowerShell in the VM: {err.read().decode(errors='replace').strip()[:300]}")
@@ -119,7 +123,11 @@ class Guest:
 
     def tunnel(self, port: int) -> paramiko.Channel:
         try:
-            return self._ssh().get_transport().open_channel("direct-tcpip", ("127.0.0.1", port), ("127.0.0.1", 0), timeout=10)
+            return (
+                self._ssh()
+                .get_transport()
+                .open_channel("direct-tcpip", ("127.0.0.1", port), ("127.0.0.1", 0), timeout=10)
+            )
         except (OSError, paramiko.SSHException) as e:
             raise AgentUnavailableError(f"agent port {port}: {e}") from e
 

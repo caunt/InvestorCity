@@ -1,11 +1,10 @@
 """The game as the watchdog sees and drives it: screen reads, clicks proved by their effect, Robux safety, the game's
 screens and routes, popups, the income boost and anti-idle. Everything is found by its text, never by position."""
 
-import io
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -32,25 +31,8 @@ def now() -> datetime:
 
 
 @dataclass
-class Window:
-    left: int
-    top: int
-    right: int
-    bottom: int
-    zoomed: bool = False
-
-
-@dataclass
 class Ctx:
     screen: Screen | None = None
-
-
-@dataclass
-class Failure:
-    time: datetime
-    what: str
-    why: str
-    png: bytes = field(repr=False)
 
 
 @dataclass
@@ -132,7 +114,11 @@ def dialog_title(screen: Screen, spec: str) -> Box | None:
     ref = min(find_all(screen, spec.removeprefix("above:")), key=lambda b: b.y, default=None)
     if not ref:
         return None
-    above = [b for b in screen.boxes if 0.5 * ref.h < ref.cy - b.cy <= 4 * ref.h and b.x < ref.right + 3 * ref.h and b.right > ref.x]
+    above = [
+        b
+        for b in screen.boxes
+        if 0.5 * ref.h < ref.cy - b.cy <= 4 * ref.h and b.x < ref.right + 3 * ref.h and b.right > ref.x
+    ]
     return min(above, key=lambda b: ref.cy - b.cy, default=None)
 
 
@@ -153,28 +139,27 @@ class Game:
         self.clicks_locked_until: datetime | None = None
         self.boost_empty_until = datetime.min.replace(tzinfo=UTC)
         self.idle_retry_at: datetime | None = None
-        self.failures: deque[Failure] = deque(maxlen=10)
-        self.window: Window | None = None
+        self.window: Box | None = None
         self.last_screen: Screen | None = None
         self.region: tuple[int, int, int, int] | None = None  # read only this part, except every 5th read
-        self._region_reads = 0
+        self.region_reads = 0
 
     # ------------------------------------------------------------------ seeing
-    def show(self) -> Window:
+    def show(self) -> Box:
         """Roblox restored, fully on screen and in front."""
         info = self.agent("show")
         if info.get("note"):
             log.info(info["note"])
         if not info.get("foreground"):
             raise TaskFailedError("could not bring Roblox to the front")
-        self.window = Window(info["left"], info["top"], info["right"], info["bottom"], info["zoomed"])
+        self.window = Box(info["left"], info["top"], info["right"] - info["left"], info["bottom"] - info["top"])
         return self.window
 
     def capture(self) -> tuple[Image.Image, int, int]:
         win = self.show()
         desktop = self.vnc.screenshot()
-        left, top = max(0, win.left), max(0, win.top)
-        image = desktop.crop((left, top, min(desktop.width, win.right), min(desktop.height, win.bottom)))
+        left, top = max(0, int(win.x)), max(0, int(win.y))
+        image = desktop.crop((left, top, min(desktop.width, int(win.right)), min(desktop.height, int(win.bottom))))
         if min(image.size) < 100:
             raise TaskFailedError("the Roblox window is too small to read")
         return image, left, top
@@ -185,9 +170,9 @@ class Game:
     def screen(self, thorough: bool = False) -> Screen:
         self.check_in_game()
         image, left, top = self.capture()
-        region = self.region if not thorough and self.region and self._region_reads % 5 != 4 else None
+        region = self.region if not thorough and self.region and self.region_reads % 5 != 4 else None
         if self.region and not thorough:
-            self._region_reads += 1
+            self.region_reads += 1
         if region:
             lines = self.ocr.read(image.crop(region), region[0], region[1])
         else:
@@ -212,8 +197,13 @@ class Game:
         self.agent("key", vk=key[0], scan=key[1])
 
     # ------------------------------------------------------------------ waiting
-    def wait(self, until: Callable[[Screen], bool], need: int = 1, timeout: float | None = None,
-             watch: Callable[[Screen], None] | None = None) -> Screen | None:
+    def wait(
+        self,
+        until: Callable[[Screen], bool],
+        need: int = 1,
+        timeout: float | None = None,
+        watch: Callable[[Screen], None] | None = None,
+    ) -> Screen | None:
         """Read until `until` holds `need` reads in a row, or the time is up after at least 3 reads. Every other read,
         and every read after a success or past the deadline, is thorough: one OCR miss must not look like 'gone'."""
         deadline = time.monotonic() + (self.cfg.click_timeout_sec if timeout is None else timeout)
@@ -256,22 +246,37 @@ class Game:
 
     def _lock_clicks(self, what: str, why: str) -> None:
         self.clicks_locked_until = now() + timedelta(hours=self.cfg.click_lock_hours)
-        self.record_failure(f"SAFETY {why} after {what}", why)
         log.info("SAFETY: %s after clicking '%s'; all clicks off for %g h.", why, what, self.cfg.click_lock_hours)
 
     def close_gift_dialog(self, ctx: Ctx) -> Screen:
         """Never Select anyone: its red X closes it."""
-        result = self.click("close X of Choose Player", screen=ctx.screen, confirm=2,
-                            locate=lambda s: self.close_button(find(s, "~^Choose Player$")), verify=lambda a: not gift_dialog(a))
+        result = self.click(
+            "close X of Choose Player",
+            screen=ctx.screen,
+            confirm=2,
+            locate=lambda s: self.close_button(find(s, "~^Choose Player$")),
+            verify=lambda a: not gift_dialog(a),
+        )
         log.info("Closed the gift dialog with its X.")
         return result
 
     # ------------------------------------------------------------------ clicking
-    def click(self, target: str, *, screen: Screen | None = None, near: Sequence[str] | str | Box | None = None,
-              relation: Relation = "near", locate: Callable[[Screen], Box | None] | None = None,
-              verify: Callable[[Screen], bool] | None = None, gone: str | None = None, confirm: int = 1,
-              attempts: int = 2, safe_to_retry: Callable[[Screen], bool] | None = None, settle: float = 6,
-              optional: bool = False) -> Screen | None:
+    def click(
+        self,
+        target: str,
+        *,
+        screen: Screen | None = None,
+        near: Sequence[str] | str | Box | None = None,
+        relation: Relation = "near",
+        locate: Callable[[Screen], Box | None] | None = None,
+        verify: Callable[[Screen], bool] | None = None,
+        gone: str | None = None,
+        confirm: int = 1,
+        attempts: int = 2,
+        safe_to_retry: Callable[[Screen], bool] | None = None,
+        settle: float = 6,
+        optional: bool = False,
+    ) -> Screen | None:
         """Click a target and prove it worked: found twice at the same spot first (the UI stopped moving), passed by
         the safety checks, then the screen polled until `verify` holds (or `gone` disappears, seen twice). A second
         attempt needs `safe_to_retry` to prove on two reads that the first click did nothing."""
@@ -326,7 +331,11 @@ class Game:
         area = Box(title.right, title.cy - 1.6 * title.h, 12 * title.h, 3.2 * title.h)
         red = color_patch(self.pixels(), area, lambda c: (c[..., 0] > 200) & (c[..., 1] < 110) & (c[..., 2] < 110))
         if red and red.w > 2.2 * title.h:  # several red things: the nearest button only
-            red = color_patch(self.pixels(), Box(red.x, area.y, 2.2 * title.h, area.h), lambda c: (c[..., 0] > 200) & (c[..., 1] < 110))
+            red = color_patch(
+                self.pixels(),
+                Box(red.x, area.y, 2.2 * title.h, area.h),
+                lambda c: (c[..., 0] > 200) & (c[..., 1] < 110),
+            )
         return red
 
     # ------------------------------------------------------------------ popups and navigation
@@ -351,12 +360,24 @@ class Game:
     def clear_popups(self, ctx: Ctx) -> None:
         """Deal with whatever covers the game, one popup at a time."""
         popups: tuple[tuple[str, Callable[[Screen], bool], Callable[[Ctx], Screen]], ...] = (
-            ("Roblox menu", lambda x: has(x, "~Respawn$") and has(x, "~Leave$"), lambda _: self._close_with_key(ESC, "~Respawn$")),
+            (
+                "Roblox menu",
+                lambda x: has(x, "~Respawn$") and has(x, "~Leave$"),
+                lambda _: self._close_with_key(ESC, "~Respawn$"),
+            ),
             ("purchase prompt", purchase_prompt, self._purchase_prompt),
             ("gift dialog", gift_dialog, self.close_gift_dialog),
             ("Offline Earnings", lambda x: has(x, "~Offline Earnings"), self._collect),
-            ("emote wheel", lambda x: has(x, "~Select an Emote"), lambda _: self._close_with_key(PERIOD, "~Select an Emote")),
-            ("player list", lambda x: has(x, "~^People$") and has(x, "~^NetWorth$"), lambda _: self._close_with_key(TAB, "~^NetWorth$")),
+            (
+                "emote wheel",
+                lambda x: has(x, "~Select an Emote"),
+                lambda _: self._close_with_key(PERIOD, "~Select an Emote"),
+            ),
+            (
+                "player list",
+                lambda x: has(x, "~^People$") and has(x, "~^NetWorth$"),
+                lambda _: self._close_with_key(TAB, "~^NetWorth$"),
+            ),
         )
         for _ in range(4):
             popup = next((p for p in popups if p[1](ctx.screen)), None)
@@ -367,13 +388,7 @@ class Game:
         raise TaskFailedError("popups keep coming back")
 
     def clear_popups_now(self) -> None:
-        try:
-            self.clear_popups(Ctx(self.screen()))
-        except TaskInterruptedError:
-            raise
-        except WatchdogError as e:
-            self.record_failure("popups", str(e))
-            raise
+        self.clear_popups(Ctx(self.screen()))
 
     def go(self, ctx: Ctx, target: str) -> None:
         """Walk to a screen, one verified click per hop. Bar buttons toggle, so a move is never clicked blindly twice:
@@ -400,11 +415,24 @@ class Game:
             try:
                 if step.close:
                     locate = lambda s, step=step: self.close_button(dialog_title(s, step.close))
-                    ctx.screen = self.click(f"close X of {here}", screen=ctx.screen, locate=locate, verify=arrived,
-                                            confirm=step.confirm, attempts=1)
+                    ctx.screen = self.click(
+                        f"close X of {here}",
+                        screen=ctx.screen,
+                        locate=locate,
+                        verify=arrived,
+                        confirm=step.confirm,
+                        attempts=1,
+                    )
                 else:
-                    ctx.screen = self.click(step.click, screen=ctx.screen, near=step.near, relation=step.relation,
-                                            verify=arrived, confirm=step.confirm, attempts=1)
+                    ctx.screen = self.click(
+                        step.click,
+                        screen=ctx.screen,
+                        near=step.near,
+                        relation=step.relation,
+                        verify=arrived,
+                        confirm=step.confirm,
+                        attempts=1,
+                    )
                 sure, misses = True, 0
             except (SafetyStopError, TaskInterruptedError):
                 raise
@@ -424,9 +452,12 @@ class Game:
         if len(mine) != 1:
             return None
         titles = find_all(screen, "~Boost$")
-        hits = [u for u in find_all(screen, "~^Use 1$")
-                if (owner := min((t for t in titles if t.cy < u.cy), key=lambda t: u.cy - t.cy, default=None))
-                and abs(owner.cy - mine[0].cy) <= mine[0].h / 2]
+        hits = [
+            u
+            for u in find_all(screen, "~^Use 1$")
+            if (owner := min((t for t in titles if t.cy < u.cy), key=lambda t: u.cy - t.cy, default=None))
+            and abs(owner.cy - mine[0].cy) <= mine[0].h / 2
+        ]
         return hits[0] if len(hits) == 1 else None
 
     def boost_stock(self, screen: Screen) -> int | None:
@@ -439,7 +470,9 @@ class Game:
             return parse_count(count.text)
         spot = (use.x - 0.2 * use.w, use.y - 2.2 * use.h, use.right + 0.2 * use.w, use.y - 0.7 * use.h)
         part = screen.image.crop(tuple(map(int, spot)))  # a lone digit missed in the whole read: that spot alone
-        words = [w.text.strip(".,:;") for line in self.ocr.read(part, scale=max(2, 60 / part.height)) for w in line.words]
+        words = [
+            w.text.strip(".,:;") for line in self.ocr.read(part, scale=max(2, 60 / part.height)) for w in line.words
+        ]
         return parse_count(words[0]) if len(words) == 1 else None
 
     def income_boost(self) -> None:
@@ -454,15 +487,15 @@ class Game:
                 self.boost_empty_until = now() + timedelta(minutes=30)
                 log.info("Income Boost: none left.")
             else:
-                ctx.screen = self.click('Income Boost "Use 1"', screen=ctx.screen, locate=self.boost_use, confirm=2,
-                                        verify=lambda a: self.boost_stock(a) == stock - 1,
-                                        safe_to_retry=lambda s: self.boost_stock(s) == stock)
+                ctx.screen = self.click(
+                    'Income Boost "Use 1"',
+                    screen=ctx.screen,
+                    locate=self.boost_use,
+                    confirm=2,
+                    verify=lambda a: self.boost_stock(a) == stock - 1,
+                    safe_to_retry=lambda s: self.boost_stock(s) == stock,
+                )
                 log.info("Income Boost: used one, %d left.", stock - 1)
-        except TaskInterruptedError:
-            raise
-        except WatchdogError as e:
-            self.record_failure("income boost", str(e))
-            raise
         finally:
             try:
                 self.go(ctx, "Main")
@@ -473,8 +506,10 @@ class Game:
     def idle_spot(self, screen: Screen) -> Box | None:
         """Open game world: no text near it, safe to click."""
         margin = max(30, 0.065 * min(screen.width, 1.4 * screen.height))
-        grid = sorted(((x, y) for y in (0.3, 0.4, 0.5, 0.6, 0.7) for x in (0.25, 0.35, 0.45, 0.55, 0.65, 0.75)),
-                      key=lambda p: abs(p[0] - 0.5) + abs(p[1] - 0.5))
+        grid = sorted(
+            ((x, y) for y in (0.3, 0.4, 0.5, 0.6, 0.7) for x in (0.25, 0.35, 0.45, 0.55, 0.65, 0.75)),
+            key=lambda p: abs(p[0] - 0.5) + abs(p[1] - 0.5),
+        )
         for fx, fy in [(0.5, 0.5), (0.5, 0.32), (0.3, 0.4), (0.7, 0.4), (0.35, 0.62), (0.65, 0.62), *grid]:
             spot = Box(screen.width * fx, screen.height * fy, 0, 0, "game world")
             if any(b.contains(spot.x, spot.y, margin) for b in screen.boxes):
@@ -501,13 +536,3 @@ class Game:
                 return
         self.idle_retry_at = now() + timedelta(minutes=1)
         log.info("Anti-idle: no open game world on screen; trying again in a minute.")
-
-    # ------------------------------------------------------------------ failures
-    def record_failure(self, what: str, why: str) -> None:
-        """What the game looked like when a task failed, kept in memory for the API."""
-        png = io.BytesIO()
-        try:
-            self.capture()[0].save(png, "PNG")
-        except WatchdogError:
-            pass
-        self.failures.append(Failure(now(), what, why, png.getvalue()))

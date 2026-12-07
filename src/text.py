@@ -8,7 +8,7 @@ DENY = r"(?i)^\W*Den[yguvj]\W*$"
 DENY_ALL = r"(?i)^\W*De[nmr][yguvj]\W*A[l1I|!]{2}\W*$"
 RECRUIT = r"(?i)\bRec[a-z0-9|]{2,5}t\W*$"
 
-_NUMBER = re.compile(r"([0-9OoIl|.]+)([KMB]?)", re.I)
+_NUMBER = re.compile(r"([0-9OoIl|.]+)([KMB]?)", re.IGNORECASE)
 _MULTIPLIER = {"K": 1e3, "M": 1e6, "B": 1e9}
 
 
@@ -33,7 +33,7 @@ def parse_number(text: str) -> float | None:
     match = _NUMBER.fullmatch(text)
     if not match:
         return None
-    digits = re.sub(r"[Il|]", "1", re.sub(r"[Oo]", "0", match[1], flags=re.I), flags=re.I)
+    digits = re.sub(r"[Il|]", "1", re.sub(r"[Oo]", "0", match[1], flags=re.IGNORECASE), flags=re.IGNORECASE)
     multiplier = _MULTIPLIER.get(match[2].upper(), 1.0)
     if multiplier == 1 and re.fullmatch(r"\d{1,3}(\.\d{3})+", digits):
         digits = digits.replace(".", "")
@@ -45,7 +45,7 @@ def parse_number(text: str) -> float | None:
 
 def parse_count(text: str) -> int | None:
     """A 1-4 digit count. A leading zero means a price whose Robux icon was read as '0'."""
-    if not re.fullmatch(r"[0-9OoIl|]{1,4}", text, re.I):
+    if not re.fullmatch(r"[0-9OoIl|]{1,4}", text, re.IGNORECASE):
         return None
     digits = canon(text)
     return int(digits) if digits.isdigit() and (len(digits) == 1 or digits[0] != "0") else None
