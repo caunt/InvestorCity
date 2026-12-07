@@ -290,6 +290,11 @@ class Game:
             else:
                 raise TaskError(f"'{what}' did not hold still")
             self.tap(screen, box, what)
+            began, near = time.monotonic(), Box(box.cx - 60, box.cy - 60, 120, 120)
+            while time.monotonic() - began < 1.5:  # a read before the click shows makes the next one thorough
+                if changed(screen, frame := self.capture()) >= STILL or changed(screen, frame, near) >= 0.02:
+                    break
+                time.sleep(0.1)
             if after := self.wait(lambda s: has(s, DIALOG) or verify(s), reads):
                 if has(after, DIALOG):  # refused before the click, so it came from it
                     self.locked_until = time.monotonic() + 24 * 3600

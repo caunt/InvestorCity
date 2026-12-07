@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from .game import Game, StoppedError, TaskError, UnsafeError, color_patch, screen_name
+from .game import ROUTES, Game, StoppedError, TaskError, UnsafeError, close_x, color_patch, screen_name
 from .screen import Box, Screen, canon, edit_distance, find_all, number, stars
 
 log = logging.getLogger("investorcity")
@@ -456,7 +456,7 @@ class Hunter:
         it must be. Places stay known with the thumb as the measure of scrolling, so a known building (or the last
         known, to count on from) is scrolled to without reading on the way."""
         game = self.game
-        self.screen = game.go("Manage")
+        self.screen = game.go("Manage", self.screen)  # the last visit ended there: no fresh thorough read
         if not (grid := manage_grid(self.screen)):
             self.screen = game.screen(thorough=True)
             if not (grid := manage_grid(self.screen)):
@@ -476,7 +476,7 @@ class Hunter:
                 self.wheel_to_end(x, y, True, lambda: [("", p.box.cy) for p in places(game.screen(), grid)])
             walk = self.walk = Walk(key, t := self.thumb(grid))
         offset = walk.offset + ((t - walk.thumb) / walk.rate if walk.rate and None not in (t, walk.thumb) else 0)
-        self.screen = game.screen() if t is not None else self.settled(grid)
+        self.screen = game.screen(settle=True) if t is not None else self.settled(grid)
         visible, misses, still, down = places(self.screen, grid), 0, 0, False
         for _ in range(200):
             if visible is not None:
@@ -522,7 +522,7 @@ class Hunter:
             elif far and turned is not None:  # nothing to read on the way
                 offset, visible, moved = offset + turned / walk.rate, None, abs(turned) > 1.5
             else:
-                self.screen = game.screen() if t is not None else self.settled(grid)
+                self.screen = game.screen(settle=True) if t is not None else self.settled(grid)
                 now = places(self.screen, grid)
                 shift = scroll_shift(visible, now) if visible is not None and not up else None
                 if shift is not None and turned is not None:
@@ -582,6 +582,8 @@ class Hunter:
             self.screen,
             settle=16,
         )
+        title = next(r.click[2:] for r in ROUTES if (r.source, r.target) == (kind.dialog, "Manage"))
+        shut = close_x(self.screen, title)
         try:
             if not (base := row_number(self.screen, kind.base, kind.value)):  # staff's shows only in Applicants
                 self.open_applicants(kind)
@@ -605,9 +607,19 @@ class Hunter:
             return False
         finally:
             with suppress(TaskError):
-                self.screen = game.go("Manage", self.screen)
+                self.leave(shut)
                 if plain:  # one round of applicants, no look at the workers, no hire
                     self.round_trip = time.monotonic() - began
+
+    def leave(self, shut: Box | None) -> None:
+        """Back to the building list; from Applicants in one click, on the building's X still in view beside it."""
+        red = lambda c: (c[..., 0] > 90) & (c[..., 0] > 1.8 * c[..., 1]) & (c[..., 0] > 1.8 * c[..., 2])  # dimmed
+        if shut and screen_name(self.screen) == "Applicants":
+            with suppress(TaskError):
+                x, there = (lambda s: shut if color_patch(s, shut, red) else None), lambda s: screen_name(s) == "Manage"
+                self.screen = self.game.click("the building's X", x, there, self.screen, 2)
+                return
+        self.screen = self.game.go("Manage", self.screen)
 
     def replace(self, kind: Kind, base: float, good: Card, where: str, entry: dict[str, Any]) -> None:
         """The applicant found fills an empty place, or replaces the first worker below the wanted stars, let go only
@@ -729,25 +741,21 @@ class Hunter:
         return None
 
     def deny_all(self, applicants: Callable[[Screen], list[Card]]) -> Card | None:
-        """Deny All while everyone listed is below the bar. The first one must be gone after; one it keeps is returned,
-        to be denied by itself."""
-        first: list[Card] = []
+        """Deny All while everyone listed is below the bar: the list must change. It keeps those as good as the worst
+        worker; the first one kept is returned, to be denied by itself."""
+        shown: list[Card] = []
 
         def button(s: Screen) -> Box | None:
-            if not (shown := applicants(s)) or not all(c.below(self.stars) for c in shown):
+            if not (now := applicants(s)) or not all(c.below(self.stars) for c in now):
                 return None
-            first[:] = shown[:1]
+            shown[:] = now
             return find_deny_all(s)
 
-        cleared = lambda s: not any(c.same(first[0]) for c in applicants(s))
-        try:
-            self.screen = self.game.click("Deny All", button, cleared, self.screen, settle=16)
-        except TaskError:
-            self.screen = self.game.screen(thorough=True)
-            if not first or cleared(self.screen):
-                raise
-            log.info("Hunt: Deny All keeps %s (%s*); denying it by itself.", first[0].name, first[0].stars)
-            return first[0]
+        changed = lambda s: [c.key for c in applicants(s)] != [c.key for c in shown]
+        self.screen = self.game.click("Deny All", button, changed, self.screen, settle=16)
+        if any(c.same(shown[0]) for c in applicants(self.screen)):
+            log.info("Hunt: Deny All keeps %s (%s*); denying it by itself.", shown[0].name, shown[0].stars)
+            return shown[0]
         return None
 
     def deny(self, applicants: Callable[[Screen], list[Card]], bad: Card) -> None:

@@ -33,13 +33,13 @@ class Vnc:
         return self._io(self._frame)
 
     def click(self, x: float, y: float, right: bool = False) -> None:
-        """A hover with a wiggle, then a press long enough for slow frames: Roblox misses quicker clicks (0.5 s ones
-        under load)."""
-        for dx, pause in ((0, 0.25), (2, 0.25), (0, 0.5)):
-            self.pointer(x + dx, y)
+        """A wiggle onto the spot (Roblox acts on a button it saw the mouse move onto), then a press long enough for
+        slow frames."""
+        for dx, dy, pause in ((-6, -4, 0.1), (6, 4, 0.1), (0, 0, 0.2)):
+            self.pointer(x + dx, y + dy)
             time.sleep(pause)
         self.pointer(x, y, 4 if right else 1)
-        time.sleep(0.35)
+        time.sleep(0.2)
         self.pointer(x, y)
 
     def wheel(self, x: float, y: float, up: bool, pause: float = 0.7) -> None:

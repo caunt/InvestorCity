@@ -49,7 +49,24 @@ class Screen:
 
 class Ocr:
     def __init__(self) -> None:
-        self.engine, self.lock = RapidOCR(intra_op_num_threads=4, inter_op_num_threads=1), threading.Lock()
+        self.engine = RapidOCR(intra_op_num_threads=4, inter_op_num_threads=1, rec_batch_num=1)
+        self.lock, self.known = threading.Lock(), {}
+        recognize = self.engine.text_rec
+
+        def text_rec(crops: list[np.ndarray], word_boxes: bool = False) -> tuple[list, float]:
+            """A line seen before, pixel for pixel, is not read again: most of a read is reading lines, and most
+            lines stay put. One at a time (batch 1), so a line reads the same whatever is read with it."""
+            keys = [(c.shape, hash(c.tobytes())) for c in crops]
+            found = [self.known.get(k) for k in keys]
+            if new := [i for i, r in enumerate(found) if r is None]:
+                for i, r in zip(new, recognize([crops[i] for i in new], word_boxes)[0], strict=True):
+                    found[i] = r
+                if len(self.known) > 20000:
+                    self.known.clear()
+                self.known.update((keys[i], found[i]) for i in new)
+            return found, 0.0
+
+        self.engine.text_rec = text_rec
 
     def read(self, image: Image.Image, thorough: bool = False) -> list[Box]:
         """Each line once; thorough adds a 2x read, as small text (a lone digit) reads better enlarged."""
@@ -60,7 +77,7 @@ class Ocr:
         if scale > 1:
             image = image.resize((image.width * scale, image.height * scale), Image.Resampling.LANCZOS)
         with self.lock:
-            result, _ = self.engine(np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+            result, _ = self.engine(np.asarray(image.convert("RGB"))[:, :, ::-1].copy(), use_cls=False)
         boxes = []
         for quad, text, _ in result or []:
             xs, ys = [p[0] / scale for p in quad], [p[1] / scale for p in quad]
