@@ -23,7 +23,7 @@ ENV VERSION="core11" \
 # dependency (that one needs libGL) and the headless OpenCV replaces it. The last step proves OCR loads, models included.
 COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1
-COPY pyproject.toml README.md /tmp/investorcity/
+COPY pyproject.toml /tmp/investorcity/
 COPY src /tmp/investorcity/src
 RUN uv python install 3.12 \
  && uv venv -p 3.12 /opt/investorcity \
@@ -34,9 +34,8 @@ RUN uv python install 3.12 \
  && rm -rf /tmp/investorcity
 
 # First-boot setup of a fresh Windows: dockur copies /oem to C:\OEM and runs install.bat once, after the install.
-COPY oem /oem
-COPY docker/start.sh /app/start.sh
+COPY install.bat setup.ps1 /oem/
+COPY start.sh /app/start.sh
 RUN chmod 755 /app/start.sh
 
-EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini", "-s", "/app/start.sh"]

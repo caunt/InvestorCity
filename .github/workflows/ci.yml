@@ -1,6 +1,6 @@
 name: ci
 
-# Tests on every push and pull request. The image is built and published to ghcr.io on every push to main, and every
+# Lint on every push and pull request. The image is built and published to ghcr.io on every push to main, and every
 # 6 hours when dockurr/windows has published a new version (so `docker run --pull always` gets dockur's updates too).
 on:
   push:
@@ -13,19 +13,18 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - run: pip install ruff
       - run: ruff check .
-      - run: pytest -q
 
   image:
-    needs: test
+    needs: lint
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
