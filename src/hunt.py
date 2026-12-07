@@ -574,6 +574,11 @@ class Hunter:
                 still, down = (0, True) if moved else (still + 1, down)
                 if still >= (4 if down else 10):
                     return ""
+            elif known:  # wheeling for a known place, the list at an end: its measure is off; count anew
+                still = 0 if moved else still + 1
+                if still >= 3:
+                    self.walk = None
+                    raise TaskError("the building list stopped short of a known place")
         raise TaskError(f"building #{number} not reached")
 
     def open_card(self, grid: Grid, place: Place, pitch: float) -> str:
@@ -733,7 +738,9 @@ class Hunter:
         y = self.screen.top + fmean(c.value_box.cy for c in shown)
         for up in (False, True):
             still = 0
-            while still < 2 and not (taken and len(seen) >= taken[0]):
+            for _ in range(15):
+                if still >= 2 or (taken and len(seen) >= taken[0]):
+                    break
                 before = signature(self.screen)
                 game.vnc.wheel(x, y, up)
                 shown = look(shown)
