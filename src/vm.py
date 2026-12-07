@@ -1,207 +1,241 @@
-"""The VM from inside the dockur container: its screen over QEMU's VNC, SSH into Windows, and the desktop agent.
-Nothing is written to disk on either side."""
+"""The VM, seen from the dockur container: screen, mouse and keys through QEMU's VNC; SSH into Windows; and a tiny
+agent in the desktop session for the Roblox window and process. Nothing is written to disk on either side."""
 
 import base64
-import gzip
 import hashlib
 import json
 import socket
 import struct
 import threading
 import time
-from importlib import resources
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 import numpy as np
 import paramiko
 from PIL import Image
 
-from .errors import AgentError, AgentUnavailableError, WatchdogError
-from .logs import log
+
+class UnavailableError(Exception):
+    """Windows, SSH or the agent is not up (yet)."""
 
 
 class Vnc:
-    """Screenshots from QEMU's VNC server, straight into memory."""
+    """Screenshots straight into memory, and real input through QEMU's USB tablet and keyboard."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 5900) -> None:
-        self.address = (host, port)
-        self._socket: socket.socket | None = None
-        self._size = (0, 0)
-        self._lock = threading.Lock()
-
-    def _read(self, n: int) -> bytes:
-        data = bytearray()
-        while len(data) < n:
-            chunk = self._socket.recv(n - len(data))
-            if not chunk:
-                raise WatchdogError("VNC connection closed")
-            data += chunk
-        return bytes(data)
-
-    def _connect(self) -> None:
-        self._socket = socket.create_connection(self.address, timeout=15)
-        self._socket.sendall(self._read(12))  # echo the protocol version
-        self._read(self._read(1)[0])  # security types; choose None
-        self._socket.sendall(b"\x01")
-        if struct.unpack(">I", self._read(4))[0]:
-            raise WatchdogError("VNC refused the connection")
-        self._socket.sendall(b"\x01")  # shared: other viewers stay connected
-        width, height = struct.unpack(">HH", self._read(4))
-        self._read(16)
-        self._read(struct.unpack(">I", self._read(4))[0])
-        self._size = (width, height)
-        # 32-bit true colour, then encodings: raw, and DesktopSize for resolution changes
-        self._socket.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-        self._socket.sendall(struct.pack(">BxHii", 2, 2, 0, -223))
+    def __init__(self) -> None:
+        self.sock: socket.socket | None = None
+        self.size = (0, 0)
+        self.lock = threading.Lock()
 
     def screenshot(self) -> Image.Image:
-        with self._lock:
+        return self._io(self._frame)
+
+    def click(self, x: float, y: float, right: bool = False) -> None:
+        """A hover with a wiggle, then a press long enough for slow frames: Roblox misses quicker clicks."""
+        for dx, pause in ((0, 0.25), (2, 0.25), (0, 0.5)):
+            self.pointer(x + dx, y)
+            time.sleep(pause)
+        self.pointer(x, y, 4 if right else 1)
+        time.sleep(0.35)
+        self.pointer(x, y)
+
+    def wheel(self, x: float, y: float, up: bool) -> None:
+        self.pointer(x, y)
+        time.sleep(0.25)
+        self.pointer(x, y, 8 if up else 16)
+        self.pointer(x, y)
+        time.sleep(0.7)
+
+    def key(self, keysym: int) -> None:
+        for down in (1, 0):
+            self._io(lambda down=down: self.sock.sendall(struct.pack(">BBxxI", 4, down, keysym)))
+            time.sleep(0.15)
+
+    def pointer(self, x: float, y: float, buttons: int = 0) -> None:
+        self._io(lambda: self.sock.sendall(struct.pack(">BBHH", 5, buttons, max(0, round(x)), max(0, round(y)))))
+
+    def _io[T](self, action: Callable[[], T]) -> T:
+        with self.lock:
             try:
-                if not self._socket:
+                if not self.sock:
                     self._connect()
-                return self._frame()
-            except (OSError, WatchdogError, struct.error):
-                if self._socket:
-                    self._socket.close()
-                self._socket = None
+                return action()
+            except (OSError, struct.error):
+                if self.sock:
+                    self.sock.close()
+                self.sock = None
                 raise
 
+    def _read(self, n: int) -> bytes:
+        data = b""
+        while len(data) < n:
+            if not (chunk := self.sock.recv(n - len(data))):
+                raise ConnectionError("VNC connection closed")
+            data += chunk
+        return data
+
+    def _connect(self) -> None:
+        self.sock = socket.create_connection(("127.0.0.1", 5900), timeout=15)
+        self.sock.sendall(self._read(12))  # the server's protocol version
+        self._read(self._read(1)[0])  # security types: None is ours
+        self.sock.sendall(b"\x01")
+        if self._read(4) != b"\0\0\0\0":
+            raise ConnectionError("VNC refused the connection")
+        self.sock.sendall(b"\x01")  # shared: viewers stay connected
+        self.size = struct.unpack(">HH", self._read(4))
+        self._read(16)  # its pixel format
+        self._read(struct.unpack(">I", self._read(4))[0])  # its name
+        self.sock.sendall(struct.pack(">BxxxBBBBHHHBBBxxx", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))  # 32-bit colour
+        self.sock.sendall(struct.pack(">BxHii", 2, 2, 0, -223))  # raw, and DesktopSize when the resolution changes
+
     def _frame(self) -> Image.Image:
-        width, height = self._size
-        self._socket.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
-        while True:
-            kind = self._read(1)[0]
-            if kind == 0:
-                break
+        width, height = self.size
+        self.sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, width, height))
+        while (kind := self._read(1)[0]) != 0:
             if kind == 3:  # clipboard text
-                self._read(3)
-                self._read(struct.unpack(">I", self._read(4))[0])
+                self._read(struct.unpack(">3xI", self._read(7))[0])
         frame = np.zeros((height, width, 3), np.uint8)
         for _ in range(struct.unpack(">xH", self._read(3))[0]):
             x, y, w, h, encoding = struct.unpack(">HHHHi", self._read(12))
-            if encoding == -223:  # DesktopSize: the screen changed size
-                self._size = (w, h)
+            if encoding == -223:
+                self.size = (w, h)
                 return self._frame()
-            pixels = np.frombuffer(self._read(w * h * 4), np.uint8).reshape(h, w, 4)
-            frame[y : y + h, x : x + w] = pixels[:, :, 2::-1]
+            frame[y : y + h, x : x + w] = np.frombuffer(self._read(w * h * 4), np.uint8).reshape(h, w, 4)[:, :, 2::-1]
         return Image.fromarray(frame)
 
 
-class Guest:
-    """SSH into Windows with dockur's USERNAME / PASSWORD."""
-
-    def __init__(self, host: str, user: str, password: str) -> None:
-        self.host, self.user, self.password = host, user, password
-        self._client: paramiko.SSHClient | None = None
-        self._lock = threading.Lock()
-
-    def _ssh(self) -> paramiko.SSHClient:
-        with self._lock:
-            transport = self._client.get_transport() if self._client else None
-            if not transport or not transport.is_active():
-                client = paramiko.SSHClient()
-                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507 -- the VM's private network
-                try:
-                    client.connect(
-                        self.host, username=self.user, password=self.password, timeout=10, look_for_keys=False
-                    )
-                except (OSError, paramiko.SSHException) as e:
-                    raise AgentUnavailableError(f"SSH to {self.host}: {e}") from e
-                self._client = client
-            return self._client
-
-    def run(self, script: str) -> str:
-        """Run PowerShell in Windows, outside the desktop session."""
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode()
-        _, out, err = self._ssh().exec_command(
-            f"powershell -NoProfile -NonInteractive -EncodedCommand {encoded}", timeout=120
-        )
-        text = out.read().decode(errors="replace")
-        if out.channel.recv_exit_status():
-            raise WatchdogError(f"PowerShell in the VM: {err.read().decode(errors='replace').strip()[:300]}")
-        return text
-
-    def tunnel(self, port: int) -> paramiko.Channel:
-        try:
-            return (
-                self._ssh()
-                .get_transport()
-                .open_channel("direct-tcpip", ("127.0.0.1", port), ("127.0.0.1", 0), timeout=10)
-            )
-        except (OSError, paramiko.SSHException) as e:
-            raise AgentUnavailableError(f"agent port {port}: {e}") from e
-
-
-# Starts the agent in the desktop session through a one-shot task, removed right after it starts. Also retires the
-# old PowerShell watchdog's task and what version 0.1 left behind.
-_START = r"""
-Get-ScheduledTask 'Roblox Watchdog' -ErrorAction SilentlyContinue | Disable-ScheduledTask | Out-Null
-Unregister-ScheduledTask 'InvestorCity Agent' -Confirm:$false -ErrorAction SilentlyContinue
-Remove-Item C:\ProgramData\InvestorCity -Recurse -Force -ErrorAction SilentlyContinue
-Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
-$user = "$env:USERDOMAIN\$env:USERNAME"
-$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument '{argument}'
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+PORT = 47001
+# The agent runs the PowerShell sent to it, one base64 line per connection, and answers with the output as JSON.
+AGENT = r"""$Version = '{version}'
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, {port})
+$listener.Start()
+while ($true) {
+    $client = $listener.AcceptTcpClient()
+    try {
+        $stream = $client.GetStream()
+        $script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([IO.StreamReader]::new($stream).ReadLine()))
+        $out = try { & ([scriptblock]::Create($script)) | ConvertTo-Json -Compress } catch { 'ERROR: ' + $_ }
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$out)
+        $stream.Write($bytes, 0, $bytes.Length)
+    } catch { } finally { $client.Close() }
+}"""
+VERSION = hashlib.sha256(AGENT.encode()).hexdigest()[:12]
+# Started in the desktop session, from memory, by a scheduled task that is removed right after.
+START = r"""Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument '--headless powershell -NoProfile -EncodedCommand {command}'
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
 Register-ScheduledTask InvestorCity -Action $action -Principal $principal -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0) -Force | Out-Null
 Start-ScheduledTask InvestorCity
 Start-Sleep -Seconds 3
-Unregister-ScheduledTask InvestorCity -Confirm:$false
-"""
+Unregister-ScheduledTask InvestorCity -Confirm:$false"""
+# The Roblox window restored and in front, never resized: where it is.
+WINDOW = r"""if (-not ('W.U' -as [type])) {
+    Add-Type -Namespace W -Name U -MemberDefinition @'
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] public static extern void keybd_event(byte v, byte s, uint f, long e);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+public struct RECT { public int Left, Top, Right, Bottom; }
+'@
+    [W.U]::SetProcessDPIAware() | Out-Null
+}
+$h = (Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1).MainWindowHandle
+if (-not $h) { return }
+if ([W.U]::IsIconic($h)) { [W.U]::ShowWindow($h, 9) | Out-Null; Start-Sleep -Milliseconds 500 }
+if ([W.U]::GetForegroundWindow() -ne $h) {  # an Alt tap allows taking the foreground
+    [W.U]::keybd_event(0x12, 0, 0, 0); [W.U]::keybd_event(0x12, 0, 2, 0); [W.U]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 400
+}
+$r = New-Object W.U+RECT
+[W.U]::GetWindowRect($h, [ref]$r) | Out-Null
+@{ x = $r.Left; y = $r.Top; w = $r.Right - $r.Left; h = $r.Bottom - $r.Top; max = [W.U]::IsZoomed($h); front = [W.U]::GetForegroundWindow() -eq $h }"""
+# Light settings (30 fps, lowest graphics, muted) and the window where it was (Roblox saves that only on a normal
+# close), then the game.
+LAUNCH = r"""$file = Get-ChildItem "$env:LOCALAPPDATA\Roblox\GlobalBasicSettings_*.xml" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+if ($file) {
+    $x = [IO.File]::ReadAllText($file.FullName) -replace '(<int name="FramerateCap">)-?\d+', '${1}30' -replace '(<float name="MasterVolume">)[-+.\deE]+', '${1}0' `
+        -replace '(<int name="GraphicsQualityLevel">)\d+', '${1}1' -replace '(<token name="SavedQualityLevel">)\d+', '${1}1'
+    if ($p) {
+        $x = $x -replace '(<bool name="StartMaximized">)\w+', "`${1}$("$($p.max)".ToLower())" `
+            -replace '(name="StartScreenPosition">\s*<X>)[-\d.]+(</X>\s*<Y>)[-\d.]+', "`${1}$($p.x)`${2}$($p.y)" `
+            -replace '(name="StartScreenSize">\s*<X>)[-\d.]+(</X>\s*<Y>)[-\d.]+', "`${1}$($p.w)`${2}$($p.h)"
+    }
+    [IO.File]::WriteAllText($file.FullName, $x)
+}
+$command = foreach ($key in 'roblox-player', 'roblox') { (Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\$key\shell\open\command" -ErrorAction SilentlyContinue).'(default)' }
+Start-Process (@($command)[0] -replace '^"([^"]+)".*', '$1') $uri"""
 
 
-class Agent:
-    """agent.ps1, running from memory in the desktop session: window, input, Roblox's process, log and settings.
-    Reached through an SSH tunnel to its port on the VM's 127.0.0.1."""
+class Windows:
+    """SSH into Windows (dockur's USERNAME and PASSWORD), and the agent through a tunnel to its port there."""
 
-    def __init__(self, guest: Guest, port: int) -> None:
-        self.guest, self.port = guest, port
-        script = resources.files(__package__).joinpath("agent.ps1").read_text(encoding="utf-8")
-        self.version = hashlib.sha256(script.encode()).hexdigest()[:12]
-        self._script = script.replace("__VERSION__", self.version)
-        self._lock = threading.Lock()
+    def __init__(self, host: str, user: str, password: str) -> None:
+        self.login = {"hostname": host, "username": user, "password": password, "timeout": 10, "look_for_keys": False}
+        self.client: paramiko.SSHClient | None = None
+        self.placement: dict[str, Any] | None = None  # the window, for the next launch
+        self.lock = threading.Lock()
 
-    def __call__(self, command: str, timeout: float = 30, **args: Any) -> dict[str, Any]:
-        with self._lock:
-            channel = self.guest.tunnel(self.port)
+    def ssh(self) -> paramiko.Transport:
+        if not (self.client and self.client.get_transport() and self.client.get_transport().is_active()):
+            self.client = paramiko.SSHClient()
+            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # the VM's own network
             try:
-                channel.settimeout(timeout)
-                channel.sendall(json.dumps({"cmd": command, **args}).encode() + b"\n")
-                data = b""
-                while not data.endswith(b"\n") and (chunk := channel.recv(65536)):
-                    data += chunk
+                self.client.connect(**self.login)
             except (OSError, paramiko.SSHException) as e:
-                raise AgentUnavailableError(f"agent did not answer '{command}': {e}") from e
-            finally:
-                channel.close()
-        if not data:
-            raise AgentUnavailableError(f"agent closed the connection on '{command}'")
-        reply = json.loads(data)
-        if not reply["ok"]:
-            raise AgentError(f"{command}: {reply['error']}")
-        return reply.get("data") or {}
+                raise UnavailableError(f"SSH to {self.login['hostname']}: {e}") from e
+        return self.client.get_transport()
 
-    def _running(self) -> bool:
-        try:
-            return self("ping", timeout=5).get("version") == self.version
-        except AgentError:
-            return False
+    def __call__(self, script: str) -> Any:
+        """PowerShell in the desktop session, through the agent."""
+        with self.lock:
+            try:
+                channel = self.ssh().open_channel("direct-tcpip", ("127.0.0.1", PORT), ("127.0.0.1", 0))
+                channel.settimeout(60)
+                channel.sendall(base64.b64encode(script.encode()) + b"\n")
+                out = b"".join(iter(lambda: channel.recv(65536), b"")).decode()
+                channel.close()
+            except (OSError, paramiko.SSHException) as e:
+                raise UnavailableError(f"the desktop agent: {e}") from e
+        if out.startswith("ERROR: "):
+            raise UnavailableError(f"the desktop agent: {out[7:300]}")
+        return json.loads(out) if out.strip() else None
 
     def ensure(self) -> None:
-        """Start this version of the agent unless it already runs."""
-        if self._running():
-            return
-        log.info("Starting the desktop agent %s.", self.version)
-        packed = base64.b64encode(gzip.compress(self._script.encode())).decode()
-        bootstrap = (
-            "$s = [IO.StreamReader]::new([IO.Compression.GZipStream]::new([IO.MemoryStream]::new("
-            f"[Convert]::FromBase64String('{packed}')), [IO.Compression.CompressionMode]::Decompress)).ReadToEnd(); "
-            f"& ([scriptblock]::Create($s)) -Port {self.port}"
-        )
-        argument = f'--headless powershell -NoProfile -ExecutionPolicy Bypass -Command "{bootstrap}"'.replace("'", "''")
-        self.guest.run(_START.replace("{port}", str(self.port)).replace("{argument}", argument))
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            time.sleep(2)
-            if self._running():
+        """This version of the agent, running."""
+        with suppress(UnavailableError, ValueError):
+            if self("$Version") == VERSION:
                 return
-        raise AgentUnavailableError("the desktop agent did not start (is the user logged in?)")
+        agent = AGENT.replace("{version}", VERSION).replace("{port}", str(PORT))
+        start = START.replace("{port}", str(PORT)).replace(
+            "{command}", base64.b64encode(agent.encode("utf-16-le")).decode()
+        )
+        with self.lock:
+            self.ssh()
+            command = f"powershell -EncodedCommand {base64.b64encode(start.encode('utf-16-le')).decode()}"
+            self.client.exec_command(command, timeout=120)[1].channel.recv_exit_status()
+        for _ in range(30):
+            time.sleep(2)
+            with suppress(UnavailableError, ValueError):
+                if self("$Version") == VERSION:
+                    return
+        raise UnavailableError("the desktop agent did not start (is the user logged in?)")
+
+    def window(self) -> dict[str, Any] | None:
+        if window := self(WINDOW):
+            self.placement = window
+        return window
+
+    def running(self) -> bool:
+        return bool(self("@(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue).Count"))
+
+    def stop(self) -> None:
+        self("Stop-Process -Name RobloxPlayerBeta -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3")
+
+    def launch(self, uri: str) -> None:
+        placement = f"'{json.dumps(self.placement)}' | ConvertFrom-Json" if self.placement else "$null"
+        self(f"$uri = '{uri}'\n$p = {placement}\n{LAUNCH}")

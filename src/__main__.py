@@ -1,25 +1,167 @@
-"""python -m investorcity: the watchdog and its API, next to dockur's VM."""
+"""python -m investorcity: keeps Roblox in Investor City, with an HTTP API on port 8080 inside the container:
+GET /status, GET /screenshot, POST /hunt?stars=6&building=N (building optional: all of them), DELETE /hunt."""
 
-import secrets
+import io
+import logging
+import os
+import random
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
 
-from . import logs
-from .api import serve
-from .config import Settings
-from .game import Game
-from .ocr import Ocr
-from .vm import Agent, Guest, Vnc
-from .watchdog import Watchdog
+import uvicorn
+from fastapi import FastAPI, Response
+
+from .game import Game, StoppedError, TaskError, UnsafeError, disconnected, popup, screen_name
+from .hunt import Hunter
+from .screen import Ocr, Screen, find_all
+from .vm import Desktop, Guest, UnavailableError, Vnc
+
+log = logging.getLogger("investorcity")
+
+PLACE = 70476134485723
+LINKS = ("roblox://experiences/start?placeId={}", "roblox://placeId={}")  # taken in turns while launches fail
+BACKOFF = (0, 2, 5, 10, 20, 30)  # minutes before the next launch, by failed launches in a row
+OTHER_DEVICE = re.compile(r"another device|different device|already playing", re.IGNORECASE)
+
+
+class Watchdog:
+    """Every 15 s: Roblox running, in the game, popups closed. Disconnected: Reconnect, and a restart after 3 min.
+    Another device took the account: Reconnect after a minute, or after an hour when kicked again right after. No
+    game screen for 10 min: a restart. Every ~10 min the income boost and an anti-idle click; a hunt once started."""
+
+    def __init__(self, desktop: Desktop, game: Game) -> None:
+        self.desktop, self.game, self.hunter = desktop, game, Hunter(game)
+        self.state, self.error = "starting", ""
+        self.attempts, self.failures = 0, 0
+        now = time.monotonic()
+        self.next_launch, self.next_tasks, self.seen_at = now, now, now
+        self.lost_at: float | None = None  # disconnected since
+        self.reconnect_at, self.reconnected_at = 0.0, -1e9  # another device has the account
+
+    def run(self) -> None:
+        log.info("Watchdog started for place %d.", PLACE)
+        while True:
+            try:
+                self.tick()
+                self.error = ""
+            except (TaskError, StoppedError, UnsafeError, UnavailableError) as e:
+                if str(e) != self.error:
+                    log.info("%s", e)
+                self.error = str(e)
+            except Exception:
+                log.exception("Unexpected error")
+            time.sleep(15)
+
+    def set_state(self, state: str) -> None:
+        if state != self.state:
+            log.info("State: %s", state)
+        self.state = state
+
+    def tick(self) -> None:
+        self.desktop.ensure()
+        if not self.desktop.running():
+            self.launch("Roblox is not running")
+            return
+        try:
+            screen = self.game.read()
+        except (TaskError, StoppedError):  # no window yet, or another one in front
+            screen = None
+        if screen and disconnected(screen):
+            self.disconnected(screen)
+        elif screen and (screen_name(screen) != "Unknown" or popup(screen)):
+            self.in_game(screen)
+        elif time.monotonic() - self.seen_at > 600:
+            self.restart("no game screen for 10 min")
+
+    def launch(self, why: str) -> None:
+        if (now := time.monotonic()) < self.next_launch:
+            return
+        self.attempts += 1
+        self.seen_at, self.lost_at = now, None
+        self.set_state(f"launching ({why}; attempt {self.attempts})")
+        self.desktop.launch(LINKS[(self.attempts - 1) % 2].format(PLACE))
+
+    def restart(self, why: str) -> None:
+        self.set_state(f"restarting: {why}")
+        self.desktop.stop()
+        self.next_launch = time.monotonic() + 60 * BACKOFF[min(self.attempts, len(BACKOFF) - 1)]
+
+    def disconnected(self, screen: Screen) -> None:
+        now, message = time.monotonic(), " ".join(b.text for b in screen.lines)[:200]
+        if OTHER_DEVICE.search(message):
+            if not self.reconnect_at:
+                minutes = 60 if now - self.reconnected_at < 150 else 1
+                self.reconnect_at = now + 60 * minutes
+                self.set_state(f"another device has the account; reconnecting in {minutes} min")
+            if now < self.reconnect_at:
+                return
+            self.reconnect_at, self.reconnected_at, self.lost_at = 0, now, now
+        self.lost_at = self.lost_at or now
+        reconnect = find_all(screen, "~^Reconnect$")
+        if len(reconnect) != 1 or now - self.lost_at > 180:
+            self.restart(f"disconnected: {message}")
+            return
+        self.set_state(f"disconnected, reconnecting: {message}")
+        self.game.tap(screen, reconnect[0], "Reconnect")
+        self.seen_at = now
+
+    def in_game(self, screen: Screen) -> None:
+        now = time.monotonic()
+        self.set_state("in game")
+        self.seen_at, self.lost_at, self.reconnect_at, self.attempts = now, None, 0, 0
+        self.game.clear_popups(screen)
+        if self.hunter.job:
+            self.hunter.run()
+        elif now >= self.next_tasks:
+            self.next_tasks = now + 600 + random.randint(0, 59)
+            for task in (self.game.income_boost, self.game.anti_idle):
+                try:
+                    task()
+                    self.failures = 0
+                except TaskError as e:
+                    log.info("%s failed: %s", task.__name__, e)
+                    self.failures += 1
+            if self.failures >= 6:  # a frozen game fails every click
+                self.failures = 0
+                self.restart("in-game tasks keep failing")
+
+
+def api(dog: Watchdog) -> FastAPI:
+    app = FastAPI(title="InvestorCity")
+
+    @app.get("/status")
+    def status() -> dict[str, Any]:
+        return {"state": dog.state, "error": dog.error, "hunt": dog.hunter.job}
+
+    @app.get("/screenshot")
+    def screenshot() -> Response:
+        png = io.BytesIO()
+        dog.game.vnc.screenshot().save(png, "PNG")
+        return Response(png.getvalue(), media_type="image/png")
+
+    @app.post("/hunt")
+    def hunt(stars: int = 6, building: int | None = None) -> dict[str, Any]:
+        return dog.hunter.start(stars, building)
+
+    @app.delete("/hunt")
+    def stop() -> None:
+        dog.hunter.stop()
+
+    return app
 
 
 def main() -> None:
-    logs.setup()
-    cfg = Settings.from_env()
-    agent = Agent(Guest(cfg.vm_host, cfg.vm_user, cfg.vm_password), cfg.agent_port)
-    dog = Watchdog(cfg, agent, Game(cfg, Vnc(), agent, Ocr(cfg.ocr_threads)))
-    token = cfg.api_token or secrets.token_urlsafe(24)
-    if not cfg.api_token:
-        logs.log.info("API token for this run: %s", token)
-    serve(dog, cfg.api_port, token)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    logging.getLogger("paramiko").setLevel(logging.WARNING)
+    ip = Path("/run/shm/qemu.ip")  # written by dockur
+    host = ip.read_text().strip() if ip.exists() else "172.30.0.2"
+    desktop = Desktop(Guest(host, os.environ.get("USERNAME") or "Docker", os.environ.get("PASSWORD") or "admin"))
+    dog = Watchdog(desktop, Game(Vnc(), desktop, Ocr(threads=4)))
+    server = {"host": "0.0.0.0", "port": 8080, "log_level": "warning"}  # noqa: S104 -- the port is not published
+    threading.Thread(target=uvicorn.run, args=(api(dog),), kwargs=server, daemon=True).start()
     dog.run()
 
 

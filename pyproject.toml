@@ -1,6 +1,6 @@
 [project]
 name = "investorcity"
-version = "0.2.0"
+version = "0.3.0"
 description = "Keeps a Roblox client in Investor City around the clock in a dockur Windows VM, with an HTTP API."
 requires-python = ">=3.12"
 dependencies = ["fastapi>=0.115", "uvicorn>=0.32", "paramiko>=3.5", "pillow>=11.0", "numpy>=2.1"]
@@ -23,7 +23,7 @@ target-version = "py312"
 select = ["ALL"]
 ignore = [
     "D",                                                 # docstrings where they help, not on every function
-    "COM812",                                            # conflicts with the formatter
+    "COM812", "ISC001",                                  # conflict with the formatter
     "EM", "TRY003",                                      # messages are written where the error is raised
     "PLR2004",                                           # game geometry is measured constants
     "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",  # game logic is branchy by nature

@@ -1,198 +1,157 @@
-"""OCR'd text of the Roblox window, and finding targets in it.
-
-A target is a label or a regex. A label starts with '~' and matches a run of words in its canonical form (labels of
-7+ characters may differ by one); '~^Label' must start its line, '~Label$' must end it. Anything else is a
-case-insensitive regex over whole lines.
-"""
+"""OCR, and finding text the way OCR gets it wrong ('Use I' is 'Use 1')."""
 
 import re
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import cached_property
-from typing import Literal
 
+import numpy as np
 from PIL import Image
-
-from .errors import AmbiguousTargetError
-from .text import canon, edit_distance
-
-Relation = Literal["near", "row", "column", "above"]
+from rapidocr_onnxruntime import RapidOCR
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True)
 class Box:
     x: float
     y: float
     w: float
     h: float
     text: str = ""
+    right = property(lambda b: b.x + b.w)
+    bottom = property(lambda b: b.y + b.h)
+    cx = property(lambda b: b.x + b.w / 2)
+    cy = property(lambda b: b.y + b.h / 2)
 
-    @property
-    def cx(self) -> float:
-        return self.x + self.w / 2
-
-    @property
-    def cy(self) -> float:
-        return self.y + self.h / 2
-
-    @property
-    def right(self) -> float:
-        return self.x + self.w
-
-    @property
-    def bottom(self) -> float:
-        return self.y + self.h
-
-    def contains(self, x: float, y: float, margin: float = 0) -> bool:
+    def near(self, x: float, y: float, margin: float = 0) -> bool:
         return self.x - margin <= x <= self.right + margin and self.y - margin <= y <= self.bottom + margin
 
-    def overlaps(self, other: "Box") -> bool:
-        """Same spot: the overlap covers at least half of the smaller box."""
-        w = min(self.right, other.right) - max(self.x, other.x)
-        h = min(self.bottom, other.bottom) - max(self.y, other.y)
-        return w > 0 and h > 0 and w * h >= 0.5 * min(max(1, self.w * self.h), max(1, other.w * other.h))
+    def overlaps(self, o: "Box") -> bool:
+        w, h = min(self.right, o.right) - max(self.x, o.x), min(self.bottom, o.bottom) - max(self.y, o.y)
+        return w > 0 and h > 0 and w * h >= 0.5 * min(self.w * self.h, o.w * o.h)
+
+    def part(self, start: int, end: int) -> "Box":
+        """The part of a line that holds characters start..end."""
+        n = len(self.text)
+        return Box(self.x + self.w * start / n, self.y, self.w * (end - start) / n, self.h, self.text[start:end])
 
 
-def around(boxes: Sequence[Box]) -> Box:
-    x, y = min(b.x for b in boxes), min(b.y for b in boxes)
-    return Box(x, y, max(b.right for b in boxes) - x, max(b.bottom for b in boxes) - y, " ".join(b.text for b in boxes))
-
-
-@dataclass(slots=True)
-class Line:
-    words: list[Box]
-
-    @property
-    def text(self) -> str:
-        return " ".join(w.text for w in self.words)
-
-    @property
-    def box(self) -> Box:
-        return around(self.words)
-
-
-@dataclass(eq=False)
+@dataclass
 class Screen:
-    """Lines in window pixels; left/top place the window on the desktop."""
+    """Text lines in window pixels; left and top place the window on the desktop."""
 
-    lines: list[Line]
+    lines: list[Box]
+    image: Image.Image = field(repr=False)
     left: int = 0
     top: int = 0
-    width: int = 0
-    height: int = 0
-    image: Image.Image | None = field(default=None, repr=False)
-
-    @cached_property
-    def boxes(self) -> list[Box]:
-        return [line.box for line in self.lines if line.words]
+    width = property(lambda s: s.image.width)
+    height = property(lambda s: s.image.height)
 
 
-def merge(lines: Sequence[Line]) -> list[Line]:
-    """Several reads of one frame: a line on the spot of one already kept is a duplicate."""
-    kept: list[Line] = []
-    for line in lines:
-        if line.words and not any(k.box.overlaps(line.box) for k in kept):
-            kept.append(line)
-    return kept
+class Ocr:
+    def __init__(self) -> None:
+        self.engine, self.lock = RapidOCR(intra_op_num_threads=4, inter_op_num_threads=1), threading.Lock()
+
+    def read(self, image: Image.Image, thorough: bool = False) -> list[Box]:
+        """Each line once; thorough adds a 2x read, as small text (a lone digit) reads better enlarged."""
+        lines = self._read(image, 1)
+        return lines + [b for b in self._read(image, 2) if not any(b.overlaps(a) for a in lines)] if thorough else lines
+
+    def _read(self, image: Image.Image, scale: int) -> list[Box]:
+        if scale > 1:
+            image = image.resize((image.width * scale, image.height * scale), Image.Resampling.LANCZOS)
+        with self.lock:
+            result, _ = self.engine(np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        boxes = []
+        for quad, text, _ in result or []:
+            xs, ys = [p[0] / scale for p in quad], [p[1] / scale for p in quad]
+            boxes.append(Box(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), str(text).strip()))
+        return boxes
 
 
-def _label(screen: Screen, label: str) -> list[Box]:
-    body = label[1:]
-    at_start, at_end = body.startswith("^"), body.endswith("$")
-    want = canon(body.strip("^$"))
-    slack = 1 if len(want) >= 7 else 0
-    found = []
-    for line in screen.lines:
-        words = [canon(w.text) for w in line.words]
-        real = [i for i, w in enumerate(words) if w]  # icons read as punctuation are not words
-        if not real:
-            continue
-        for i in real:
-            if at_start and i > real[0]:
-                break
-            run = ""
-            for j in range(i, len(words)):
-                run += words[j]
-                if len(run) > len(want) + slack:
-                    break
-                if (
-                    (not at_end or j >= real[-1])
-                    and len(run) >= len(want) - slack
-                    and edit_distance(run, want) <= slack
-                ):
-                    found.append(around(line.words[i : j + 1]))
-                    break
-    return found
+def canon(text: str) -> str:
+    """Lowercase letters and digits, look-alikes merged: 1 I l | ! are 1, O o are 0."""
+    return re.sub(r"[il|!]", "1", re.sub(r"[^a-z0-9|!]", "", text.lower())).replace("o", "0")
 
 
-def _regex(screen: Screen, pattern: str) -> list[Box]:
-    found = []
-    for line in screen.lines:
-        for match in re.finditer(pattern, line.text, re.IGNORECASE):
-            pos, hit = 0, []
-            for word in line.words:
-                if pos + len(word.text) > match.start() and pos < max(match.end(), match.start() + 1):
-                    hit.append(word)
-                pos += len(word.text) + 1
-            if hit:
-                found.append(around(hit))
-    return found
+def edit_distance(a: str, b: str) -> int:
+    row = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        previous, row[0] = row[0], i
+        for j, cb in enumerate(b, 1):
+            previous, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, previous + (ca != cb))
+    return row[-1]
 
 
 def find_all(screen: Screen, target: str) -> list[Box]:
-    """Every match; one label read twice (same spot, or same text a few px off) counts once."""
-    found = _label(screen, target) if target.startswith("~") else _regex(screen, target)
-    kept: list[Box] = []
-    for b in found:
-        if not any(
-            k.overlaps(b)
-            or (
-                canon(k.text) == canon(b.text)
-                and abs(k.cx - b.cx) <= 0.5 * max(k.w, b.w)
-                and abs(k.cy - b.cy) <= max(k.h, b.h)
-            )
-            for k in kept
-        ):
-            kept.append(b)
-    return kept
+    """'~Label' matches whole words in canonical form ('~^' at the line's start, '$' at its end; 7+ characters may be
+    one off); anything else is a case-insensitive regex. Each match is the matching part of its line."""
+    found = []
+    for line in screen.lines:
+        if not target.startswith("~"):
+            found += [line.part(*m.span()) for m in re.finditer(target, line.text, re.IGNORECASE)]
+            continue
+        want = canon(target.strip("~^$"))
+        slack = int(len(want) >= 7)
+        words = [(m.start(), m.end(), w) for m in re.finditer(r"\S+", line.text) if (w := canon(m[0]))]
+        for i in range(min(1, len(words)) if target.startswith("~^") else len(words)):
+            run = ""
+            for j in range(i, len(words)):
+                run += words[j][2]
+                if len(run) > len(want) + slack:
+                    break
+                if (j == len(words) - 1 or not target.endswith("$")) and edit_distance(run, want) <= slack:
+                    found.append(line.part(words[i][0], words[j][1]))
+                    break
+    return [b for i, b in enumerate(found) if not any(b.overlaps(a) for a in found[:i])]  # one text read twice
 
 
 def has(screen: Screen, target: str) -> bool:
     return bool(find_all(screen, target))
 
 
+RELATIONS: dict[str, Callable[[Box, Box], bool]] = {
+    "near": lambda _b, _a: True,
+    "row": lambda b, a: abs(b.cy - a.cy) <= max(b.h, a.h),
+    "column": lambda b, a: abs(b.x - a.x) <= max(b.h, a.h),
+    "above": lambda b, a: 0 <= a.y + 2 - b.bottom <= 3 * a.h + 2 and b.x < a.right and b.right > a.x,
+}
+
+
 def find(
-    screen: Screen, target: str, near: str | Sequence[str] | Box | None = None, relation: Relation = "near"
+    screen: Screen, target: str, near: str | tuple[str, ...] | Box | None = None, relation: str = "near"
 ) -> Box | None:
-    """Exactly one match, or the one standing in `relation` to an anchor: a box, or the first of some targets that is
-    on screen exactly once. Several matches without an anchor are an error, never a guess."""
+    """The one match, or the nearest in `relation` to an anchor: a box, or the first of some labels that is on screen
+    exactly once. Several matches and no anchor raise LookupError: never a guess."""
     matches = find_all(screen, target)
-    if not matches:
-        return None
-    anchor = near if isinstance(near, Box) else None
-    if isinstance(near, str | list | tuple):
-        ambiguous = []
-        for name in [near] if isinstance(near, str) else near:
-            hits = find_all(screen, name)
-            if len(hits) == 1:
-                anchor = hits[0]
-                break
-            if hits:
-                ambiguous.append(f"'{name}' x{len(hits)}")
-        if anchor is None:
-            if ambiguous:
-                raise AmbiguousTargetError(f"anchor on screen more than once: {', '.join(ambiguous)}")
+    if isinstance(near, str | tuple):
+        names = (near,) if isinstance(near, str) else near
+        if not (near := next((hits[0] for n in names if len(hits := find_all(screen, n)) == 1), None)):
             return None
-    if anchor is None:
+    if near is None:
         if len(matches) > 1:
-            raise AmbiguousTargetError(f"'{target}' is on screen {len(matches)} times")
-        return matches[0]
-    a = anchor
-    fits = {
-        "near": lambda _: True,
-        "row": lambda b: abs(b.cy - a.cy) <= max(b.h, a.h),
-        "column": lambda b: abs(b.x - a.x) <= max(b.h, a.h),
-        "above": lambda b: b.bottom <= a.y + 2 and a.y - b.bottom <= 3 * a.h and b.x < a.right and b.right > a.x,
-    }[relation]
-    candidates = [b for b in matches if fits(b) and (b.cx, b.cy) != (a.cx, a.cy)]
-    return min(candidates, key=lambda b: (b.cx - a.cx) ** 2 + (b.cy - a.cy) ** 2, default=None)
+            raise LookupError(f"'{target}' is on screen {len(matches)} times")
+        return matches[0] if matches else None
+    fits = [b for b in matches if RELATIONS[relation](b, near) and (b.cx, b.cy) != (near.cx, near.cy)]
+    return min(fits, key=lambda b: (b.cx - near.cx) ** 2 + (b.cy - near.cy) ** 2, default=None)
+
+
+def number(text: str) -> float | None:
+    """'$1,750,000', '$1.750.ooo' (commas read as dots), '$8.7M', '+12/min' -> a number."""
+    match = re.fullmatch(r"([0-9OoIl|.]+)([KMB]?)", re.sub(r"[\s,$+]|/min$", "", text), re.IGNORECASE)
+    if not match:
+        return None
+    digits = re.sub(r"[Il|]", "1", re.sub(r"[Oo]", "0", match[1]))
+    if not match[2] and re.fullmatch(r"\d{1,3}(\.\d{3})+", digits):
+        digits = digits.replace(".", "")
+    try:
+        return float(digits) * {"K": 1e3, "M": 1e6, "B": 1e9}.get(match[2].upper(), 1)
+    except ValueError:
+        return None
+
+
+def stars(value: float | None, base: float | None) -> int | None:
+    """value = base * (0.5 + 0.5 * stars). Off a whole star is unknown, and unknown is never acted on."""
+    if not value or not base:
+        return None
+    exact = 2 * value / base - 1
+    return round(exact) if 1 <= round(exact) <= 9 and abs(exact - round(exact)) <= 0.2 else None

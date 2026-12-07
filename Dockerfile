@@ -16,7 +16,7 @@ COPY src /tmp/investorcity/src
 RUN UV_PYTHON_INSTALL_DIR=/opt/python uv venv --no-cache -p 3.12 /opt/investorcity \
  && uv pip install --no-cache -p /opt/investorcity/bin/python /tmp/investorcity opencv-python-headless onnxruntime pyclipper shapely pyyaml six tqdm \
  && uv pip install --no-cache -p /opt/investorcity/bin/python --no-deps rapidocr-onnxruntime==1.4.4 \
- && /opt/investorcity/bin/python -c "import investorcity.api, rapidocr_onnxruntime" \
+ && /opt/investorcity/bin/python -c "import investorcity.hunt" \
  && rm -rf /tmp/investorcity
 
 # First boot of a fresh Windows (dockur runs C:\OEM\install.bat once): UTC clock (QEMU's clock is UTC), no sleep,
