@@ -290,6 +290,11 @@ class Game:
                     screen, box = seen, again
                     if still:
                         break
+                elif (
+                    changed(screen, seen) < STILL
+                    and changed(screen, seen, Box(box.cx - 60, box.cy - 60, 120, 120)) < 0.15
+                ):
+                    break  # unread now, but only a little moves by it: a blinking "!" badge
             else:
                 raise TaskError(f"'{what}' did not hold still")
             self.tap(screen, box, what)

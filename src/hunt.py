@@ -40,13 +40,12 @@ class Kind(NamedTuple):
 
 
 _STAFF = ("RetailShop", "~Fire$", r"\bRec[a-z0-9|]{2,5}t\W*$", r"\+?[\dOoIl|]+\s*/\s*min", "~^Base Production")
+_TAB = r"^(\S{1,2}\s+)?%s(\s*\S)?$"  # a tab's label: its icon may read in front, a "!" badge on it after
 KINDS = (
-    Kind(
-        r"^(\S{1,2}\s+)?Rent[eo]rs$", "Tenancy", "~Evict$", "~^Find Renters$", r"\$[\dOoIl|][\d,.OoIl|]*", "~^Base Rent"
-    ),
-    Kind(r"^(\S{1,2}\s+)?Reta[il1|]{2}$", *_STAFF),
-    Kind(r"^(\S{1,2}\s+)?Product[il1|]on$", *_STAFF),
-    Kind(r"^(\S{1,2}\s+)?Venue$", *_STAFF),
+    Kind(_TAB % "Rent[eo]rs", "Tenancy", "~Evict$", "~^Find Renters$", r"\$[\dOoIl|][\d,.OoIl|]*", "~^Base Rent"),
+    Kind(_TAB % "Reta[il1|]{2}", *_STAFF),
+    Kind(_TAB % "Product[il1|]on", *_STAFF),
+    Kind(_TAB % "Venue", *_STAFF),
 )
 
 
@@ -98,7 +97,7 @@ def cards(screen: Screen, kind: Kind, base: float | None, button: str = "") -> l
             if 0.4 * value.h < value.cy - b.cy <= 2.5 * value.h
             and min(abs(b.x - value.x), abs(b.right - value.right)) <= 2 * value.h
             and re.search(r"[A-Za-z]{2}", b.text)
-            and not re.search(r"\$|/min", b.text)
+            and not re.search(r"\$|/min|\d\s*/\s*\d", b.text)  # not money, not "10/10 hired"
         ]
         name = min(names, key=lambda b: value.cy - b.cy, default=None)
         amount = number(m[0]) if (m := re.search(kind.value, value.text, re.IGNORECASE)) else None
@@ -604,9 +603,9 @@ class Hunter:
 
     # ------------------------------------------------------------------ a building's workers
     def visit(self, number: int, entry: dict[str, Any], until: float) -> bool | None:
-        """Building #number: None past the end of the list. Its workers are looked at when entry says so (first, and
-        after a hire): True when none is below the wanted stars and no place is empty. Then applicants are drawn, a
-        round and on until `until`, or until one has the stars, who fills an empty place or replaces a worker."""
+        """Building #number: None past the end of the list, True once it needs no one. The first look counts the hires
+        it needs (workers below the wanted stars, empty places); then applicants are drawn, a round and on until
+        `until`, each one with the stars filling an empty place or replacing a worker."""
         game, job = self.game, self.job
         if not (name := self.open_building(number)):
             return None
@@ -622,28 +621,38 @@ class Hunter:
         )
         title = next(r.click[2:] for r in ROUTES if (r.source, r.target) == (kind.dialog, "Manage"))
         shut = close_x(self.screen, title)
+
+        def count(roster: list[Card], base: float, taken: tuple[int, int, Box] | None) -> None:
+            """The hires it needs: workers below the stars, any not read, empty places."""
+            below = sum(1 for c in roster if (n := stars(c.value, base)) is not None and n < self.stars)
+            unread, empty = (max(0, taken[0] - len(roster)), max(0, taken[1] - taken[0])) if taken else (0, 0)
+            entry["need"], entry["check"] = below + unread + empty, False
+
         try:
-            if not (base := row_number(self.screen, kind.base, kind.value)):  # staff's shows only in Applicants
-                self.open_applicants(kind)
-                if not (base := row_number(self.screen, kind.base, kind.value)):
+            if entry["check"]:  # a first look: who works there
+                roster, taken = self.roster(kind)
+                if base := row_number(self.screen, kind.base, kind.value):  # a rental shows it here already
+                    count(roster, base, taken)
+            if entry["check"] or entry["need"] > 0:
+                if screen_name(self.screen) != "Applicants":
+                    self.open_applicants(kind)
+                if not (base := row_number(self.screen, kind.base, kind.value)):  # staff's shows only here
                     raise TaskError("the base value is unreadable")
-            if entry["check"]:  # a first look, or after a hire
-                self.screen = game.go(kind.dialog, self.screen)
-                bad, taken = self.first_below(kind, base), slots(self.screen)
-                if not bad and not (taken and taken[0] < taken[1]):
-                    log.info("Hunt: %s #%d is done.", name, number)
-                    return True
-                entry["check"] = False
-            if screen_name(self.screen) != "Applicants":
-                self.open_applicants(kind)
-            drawn = sum(job["applicants"].values())
-            good = self.find_applicant(kind, base, until)
-            entry["drawn"] += sum(job["applicants"].values()) - drawn
-            entry["seen"] = time.time()  # its list cleared: full again in job["refill"] s
-            if good:
-                entry["check"] = True  # looked at again next time, whatever happens now
-                self.replace(kind, base, good, f"{name} #{number}", entry)
-            return False
+                if entry["check"]:
+                    count(roster, base, slots(self.screen) or taken)
+            while entry["need"] > 0:
+                drawn = sum(job["applicants"].values())
+                good = self.find_applicant(kind, base, until)
+                entry["drawn"] += sum(job["applicants"].values()) - drawn
+                entry["seen"] = time.time()  # its list cleared: full again in job["refill"] s
+                if not good:
+                    return False
+                entry["check"] = True  # a swap broken off halfway: a fresh look next time
+                if not self.replace(kind, base, good, f"{name} #{number}", entry):
+                    break
+                entry["check"], entry["need"] = False, entry["need"] - 1
+            log.info("Hunt: %s #%d is done.", name, number)
+            return True
         finally:
             with suppress(TaskError):
                 self.leave(shut)
@@ -658,23 +667,17 @@ class Hunter:
                 return
         self.screen = self.game.go("Manage", self.screen)
 
-    def replace(self, kind: Kind, base: float, good: Card, where: str, entry: dict[str, Any]) -> None:
-        """The applicant found fills an empty place, or replaces the first worker below the wanted stars, let go only
-        now: one at a time."""
+    def replace(self, kind: Kind, base: float, good: Card, where: str, entry: dict[str, Any]) -> bool:
+        """The applicant found fills an empty place (accepted right in Applicants, "1/2 hired"), or replaces the first
+        worker below the wanted stars, let go only now: one at a time. False when no one is below the stars."""
         game = self.game
-        self.screen = game.go(kind.dialog, self.screen)
         if (taken := slots(self.screen)) is None or taken[0] >= taken[1]:
-            if not (bad := self.first_below(kind, base)):
-                raise TaskError("no worker to replace")
-
-            def remove(s: Screen) -> Box | None:
-                same = [c for c in cards(s, kind, base) if c.value == bad.value and c.below(self.stars)]
-                worker = min(same, key=lambda c: edit_distance(canon(c.name), canon(bad.name)), default=None)
-                return remove_button(s, worker) if worker else None
-
-            self.screen = game.click(f"remove {bad.name}", remove, slot_change(slots(self.screen), -1), self.screen, 2)
-            log.info("Hunt: %s: removed %s (%s*).", where, bad.name, bad.stars)
-        self.open_applicants(kind)
+            self.screen = game.go(kind.dialog, self.screen)
+            if (taken := slots(self.screen)) is None or taken[0] >= taken[1]:
+                if not (bad := self.first_below(kind, base)):
+                    return False
+                self.remove(kind, base, bad, where)
+            self.open_applicants(kind)
         accept = lambda s: next((c.button for c in cards(s, kind, None, "~^Accept$") if c.same(good, 1)), None)
         self.screen = game.screen(thorough=True)
         self.screen = game.click(f"Accept {good.name}", accept, slot_change(slots(self.screen), 1), self.screen, 2)
@@ -682,10 +685,60 @@ class Hunter:
         hours, drawn = (time.time() - entry["since"]) / 3600, entry["drawn"]
         log.info("Hunt: %s: hired %s (%s*) after %.1f h and %d applicants.", where, good.name, good.stars, hours, drawn)
         entry["since"], entry["drawn"] = time.time(), 0
+        return True
+
+    def remove(self, kind: Kind, base: float, bad: Card, where: str) -> None:
+        def button(s: Screen) -> Box | None:
+            same = [c for c in cards(s, kind, base) if c.value == bad.value and c.below(self.stars)]
+            worker = min(same, key=lambda c: edit_distance(canon(c.name), canon(bad.name)), default=None)
+            return remove_button(s, worker) if worker else None
+
+        self.screen = self.game.click(f"remove {bad.name}", button, slot_change(slots(self.screen), -1), self.screen, 2)
+        log.info("Hunt: %s: removed %s (%s*).", where, bad.name, bad.stars)
 
     def open_applicants(self, kind: Kind) -> None:
         hire = lambda s: next(iter(find_all(s, kind.hire)), None)
         self.screen = self.game.click(kind.hire, hire, lambda s: screen_name(s) == "Applicants", self.screen)
+
+    def roster(self, kind: Kind) -> tuple[list[Card], tuple[int, int, Box] | None]:
+        """Who works there (values: stars need the base, read off Applicants after) and the places taken: the list
+        walked down, then up, only until as many were seen as are taken."""
+        game, seen = self.game, []
+        signature = lambda s: [(canon(c.name), c.value_box.cy) for c in cards(s, kind, None)]
+
+        def look(last: list[Card]) -> list[Card]:
+            """Cards in view; new ones are added to seen. One misread is still known by where it moved to: the
+            same value where a notch moved the last read's (by how far its names that match moved)."""
+            self.screen = game.screen()
+            if any(c.value is None for c in cards(self.screen, kind, None)):
+                self.screen = game.screen(thorough=True)
+            shown = [c for c in cards(self.screen, kind, None) if c.value and c.name != "?"]
+            moves = sorted(o.value_box.cy - c.value_box.cy for c in shown for o in last if c.same(o))
+            d = moves[len(moves) // 2] if moves else None
+            seen.extend(
+                c
+                for c in shown
+                if not any(c.same(o) for o in seen)
+                and not (
+                    d is not None
+                    and any(o.value == c.value and abs(o.value_box.cy - d - c.value_box.cy) < 8 for o in last)
+                )
+            )
+            return shown
+
+        shown, taken = look([]), slots(self.screen)
+        if not shown or (taken and len(seen) >= taken[0]):
+            return seen, taken
+        x = self.screen.left + fmean(c.value_box.cx for c in shown)
+        y = self.screen.top + fmean(c.value_box.cy for c in shown)
+        for up in (False, True):
+            still = 0
+            while still < 2 and not (taken and len(seen) >= taken[0]):
+                before = signature(self.screen)
+                game.vnc.wheel(x, y, up)
+                shown = look(shown)
+                still = still + 1 if held(signature(self.screen), before, 3) else 0
+        return seen, taken
 
     def first_below(self, kind: Kind, base: float) -> Card | None:
         """The first worker below the wanted stars with its remove button in view, the list walked from the top."""
