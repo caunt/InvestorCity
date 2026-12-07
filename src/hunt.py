@@ -531,9 +531,12 @@ class Hunter:
             y = min(max(name_box.cy - 0.38 * pitch, grid.top + 0.1 * pitch), name_box.cy - 1.2 * name_box.h)
             return Box(name_box.x, y - 2, name_box.w, 4, name_box.text) if y > grid.top else None
 
-        opened = lambda s: any(find_all(s, k.pane) for k in KINDS) and any(
-            t.cx > grid.right for t in find_all(s, f"~^{name}$")
-        )
+        def opened(s: Screen) -> bool:  # its pane, titled with its name: maybe on two lines ("Research / Facility")
+            pane = "".join(
+                canon(b.text) for b in sorted(s.lines, key=lambda b: (round(b.cy / 10), b.x)) if b.cx > grid.right
+            )
+            return any(find_all(s, k.pane) for k in KINDS) and canon(name) in pane
+
         self.screen = self.game.click(f"{name} card", picture, opened, self.screen)
         return name
 
