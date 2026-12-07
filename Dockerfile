@@ -5,7 +5,7 @@ FROM ${BASE}
 
 # Tiny11 Core, the lightest Windows Roblox runs on. No GPU: every frame is drawn by the CPU, so cores buy FPS.
 # Hyper-V enlightenments need the hypervisor bit visible. Port 8080 (the API) stays in the container.
-ENV VERSION=core11 RAM_SIZE=16G CPU_CORES=8 CPU_MODEL=Skylake-Client CPU_FLAGS=vmx=on,hle=off,rtm=off \
+ENV VERSION=core11 RAM_SIZE=6G CPU_CORES=8 CPU_MODEL=Skylake-Client CPU_FLAGS=vmx=on,hle=off,rtm=off \
     VM=Y VMX=Y HV=Y HOST_PORTS=8080
 
 # Python 3.12 of its own: rapidocr-onnxruntime does not support dockur's 3.13. Headless OpenCV replaces the
