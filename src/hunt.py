@@ -154,6 +154,13 @@ def find_deny_all(screen: Screen) -> Box | None:
     return None
 
 
+def held(now: list[tuple[str, float]], before: list[tuple[str, float]], slack: float) -> bool:
+    """Whether things held still: most of now's (name, place) are where the same name was (OCR reads one more or
+    less; equal names in rows a notch apart would pass for still otherwise)."""
+    near = [any(k == key and abs(a - b) <= slack for key, b in before) for k, a in now]
+    return 2 * sum(near) > len(near)
+
+
 def slot_change(before: tuple[int, int, Box] | None, change: int) -> Callable[[Screen], bool]:
     return lambda s: before is not None and (after := slots(s)) is not None and after[0] == before[0] + change
 
@@ -201,13 +208,28 @@ class Place(NamedTuple):
 
 
 def places(screen: Screen, grid: Grid) -> list[Place]:
-    """Building names: label-sized, with money just above or aligned with another name (not picture text)."""
-    names = [
-        b
-        for b in screen.lines
-        if grid.left < b.cx < grid.right and grid.top < b.cy < grid.bottom
-        if grid.text * 0.8 <= b.h <= grid.text * 2.5 and NAME.match(b.text.strip())
-    ]
+    """Building names: label-sized, with money just above or aligned with another name (not picture text). A name OCR
+    reads as two words ("Gaming", "Resort") is put back together, so its middle holds still."""
+    names: list[Box] = []
+    for b in sorted(screen.lines, key=lambda b: b.x):
+        if (
+            grid.left < b.cx < grid.right
+            and grid.top < b.cy < grid.bottom
+            and grid.text * 0.8 <= b.h <= grid.text * 2.5
+        ):
+            if (
+                i := next(
+                    (i for i, o in enumerate(names) if abs(o.cy - b.cy) < 0.5 * b.h and 0 <= b.x - o.right < 1.5 * b.h),
+                    None,
+                )
+            ) is not None:
+                o = names[i]
+                names[i] = Box(
+                    o.x, min(o.y, b.y), b.right - o.x, max(o.bottom, b.bottom) - min(o.y, b.y), f"{o.text} {b.text}"
+                )
+            else:
+                names.append(b)
+    names = [n for n in names if NAME.match(n.text.strip())]
     found = []
     for n in names:
         money = any(
@@ -387,19 +409,21 @@ class Hunter:
             seen,
         )
 
-    def wheel_to_end(self, x: float, y: float, up: bool, probe: Callable[[], list[float]], slack: float = 40) -> None:
+    def wheel_to_end(
+        self, x: float, y: float, up: bool, probe: Callable[[], list[tuple[str, float]]], slack: float = 40
+    ) -> None:
         """One notch at a time until two in a row move nothing (what probe measures, within slack: past an end a notch
-        still stretches the list a little). Notches past an end go to the camera: up ones zoom it in, and in first
-        person Roblox holds the mouse in the middle, so no more of them than that."""
-        last, still = probe(), 0
+        still stretches the list a little). Notches past an end are owed: as many back get swallowed, so no more."""
+        last, still, blind = probe(), 0, 0
         for _ in range(80):
-            if still >= 2:
+            if still >= 2 or blind > 4:
                 return
             self.game.vnc.wheel(x, y, up)
-            if len(current := probe()) == len(last):  # else measured another way: proves nothing
-                same = all(abs(a - b) <= slack for a, b in zip(current, last, strict=True))
-                still = still + 1 if same else 0
-            last = current
+            if (current := probe()) and last:
+                still, blind = (still + 1 if held(current, last, slack) else 0), 0
+            else:  # nothing measured proves nothing
+                blind += 1
+            last = current or last
 
     def settled(self, grid: Grid) -> Screen:
         """The list glides on after a notch: read until two reads agree."""
@@ -447,9 +471,9 @@ class Hunter:
             or (abs(t - walk.thumb) > 1 and not walk.rate)
         ):
             if t is not None:
-                self.wheel_to_end(x, y, True, lambda: [t] if (t := self.thumb(grid)) is not None else [], 2)
+                self.wheel_to_end(x, y, True, lambda: [("", t)] if (t := self.thumb(grid)) is not None else [], 2)
             else:
-                self.wheel_to_end(x, y, True, lambda: [p.box.cy for p in places(game.screen(), grid)])
+                self.wheel_to_end(x, y, True, lambda: [("", p.box.cy) for p in places(game.screen(), grid)])
             walk = self.walk = Walk(key, t := self.thumb(grid))
         offset = walk.offset + ((t - walk.thumb) / walk.rate if walk.rate and None not in (t, walk.thumb) else 0)
         self.screen = game.screen() if t is not None else self.settled(grid)
@@ -616,8 +640,10 @@ class Hunter:
         """The first worker below the wanted stars with its remove button in view, the list walked from the top."""
         game = self.game
 
-        def bad() -> Card | None:
-            self.screen = game.screen(thorough=True)
+        def bad() -> Card | None:  # read thoroughly only when a worker's stars are unreadable
+            self.screen = game.screen()
+            if any(c.stars is None for c in cards(self.screen, kind, base)):
+                self.screen = game.screen(thorough=True)
             return next(
                 (c for c in cards(self.screen, kind, base) if c.below(self.stars) and remove_button(self.screen, c)),
                 None,
@@ -628,8 +654,7 @@ class Hunter:
         in_view, taken = [c for c in cards(self.screen, kind, base) if c.name != "?"], slots(self.screen)
         if (taken and taken[0] <= len(in_view)) or (not taken and not in_view):
             return None  # everyone is in view
-        values = re.compile(kind.value, re.IGNORECASE)
-        signature = lambda s: [b.cy for b in s.lines if values.search(b.text)]
+        signature = lambda s: [(canon(c.name), c.value_box.cy) for c in cards(s, kind, base)]
         x, y = (
             (fmean(c.value_box.cx for c in in_view), fmean(c.value_box.cy for c in in_view))
             if in_view
@@ -637,15 +662,15 @@ class Hunter:
         )
         x, y = self.screen.left + x, self.screen.top + y
         self.wheel_to_end(x, y, True, lambda: signature(game.screen()))
-        moved, still = False, 0  # past an end, the first notches are swallowed
-        while still < (3 if moved else 10):
+        moved, still = False, 0  # the notches owed past the top get swallowed first
+        for _ in range(40):
+            if still >= (3 if moved else 5):
+                break
             if found := bad():
                 return found
             sign = signature(self.screen)
             game.vnc.wheel(x, y, False)
-            now = signature(game.screen())
-            same = len(now) == len(sign) and all(abs(a - b) <= 3 for a, b in zip(now, sign, strict=True))
-            moved, still = (moved, still + 1) if same else (True, 0)
+            moved, still = (moved, still + 1) if held(signature(game.screen()), sign, 3) else (True, 0)
         return None
 
     # ------------------------------------------------------------------ applicants
@@ -657,9 +682,12 @@ class Hunter:
         applicants = lambda s: sorted(cards(s, kind, base, "~^Accept$"), key=lambda c: c.value_box.cy)
         good = lambda c: c.stars is not None and c.stars >= self.stars
         counted: set[str] = set()
-        kept, fails = None, 0
+        kept, fails, away = None, 0, 0
         deadline = time.monotonic() + (60 if once else float("inf"))
         while time.monotonic() < deadline:
+            away = 0 if screen_name(self.screen) == "Applicants" else away + 1
+            if away > 4:
+                raise TaskError("the applicants list closed")
             listed = applicants(self.screen)
             for c in (c for c in listed if c.stars and c.key not in counted):
                 counted.add(c.key)

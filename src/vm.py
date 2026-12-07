@@ -26,7 +26,7 @@ class Vnc:
 
     def __init__(self) -> None:
         self.sock: socket.socket | None = None
-        self.size = (0, 0)
+        self.size, self.at = (0, 0), (-1, -1)  # the screen; where the mouse was put last
         self.lock = threading.Lock()
 
     def screenshot(self) -> Image.Image:
@@ -43,8 +43,12 @@ class Vnc:
         self.pointer(x, y)
 
     def wheel(self, x: float, y: float, up: bool, pause: float = 0.7) -> None:
-        self.pointer(x, y)
-        time.sleep(0.25)
+        """A notch; a mouse coming from elsewhere wiggles there first: Roblox scrolls the list it saw the mouse move
+        onto, and a mouse that jumped there in one step leaves notch after notch to the list it was over before."""
+        if self.at != (round(x), round(y)):
+            for dx, dy in ((-6, -4), (6, 4), (0, 0)):
+                self.pointer(x + dx, y + dy)
+                time.sleep(0.15)
         self.pointer(x, y, 8 if up else 16)
         self.pointer(x, y)
         time.sleep(pause)
@@ -55,6 +59,7 @@ class Vnc:
             time.sleep(0.15)
 
     def pointer(self, x: float, y: float, buttons: int = 0) -> None:
+        self.at = (round(x), round(y))
         self._io(lambda: self.sock.sendall(struct.pack(">BBHH", 5, buttons, max(0, round(x)), max(0, round(y)))))
 
     def _io[T](self, action: Callable[[], T]) -> T:
