@@ -1,5 +1,6 @@
 """The hunt, run only when asked for: in every building (or one), each renter or staff member below the wanted stars is
-replaced by an applicant who has them, one at a time, drawing applicants for as long as that takes.
+replaced by an applicant who has them, one at a time, drawing applicants for as long as that takes. Applicants come
+slowly, but to every building at once: the buildings that need someone are visited in turns, one round drawn at each.
 
 Rentals open Tenancy (renters, Evict, "Find Renters"); shops, research facilities and venues open a dashboard (staff,
 Fire, "Recruit"). Both lead to Applicants, listed best first, where Deny All draws a new list."""
@@ -269,7 +270,8 @@ def scroll_thumb(screen: Screen, grid: Grid) -> float | None:
 
 
 class Hunter:
-    """Runs only when started, until every building is done or it is stopped. All it knows is in memory."""
+    """Runs only when started, until every building is done or it is stopped. All it knows is in memory: the building
+    to look at next (None once all were), and the ones that need someone, in turn order."""
 
     def __init__(self, game: Game) -> None:
         self.game, self.job, self.screen, self.stars = game, None, None, 6
@@ -281,22 +283,23 @@ class Hunter:
                 "stars": stars,
                 "only": building,
                 "building": building or 1,
+                "todo": {},
                 "hired": 0,
                 "applicants": {},
-                "fails": 0,
+                "started": time.time(),
             },
         )
-        self.job["started"] = time.time()
         log.info("Hunt for %d* workers started (%s).", stars, f"building #{building}" if building else "every building")
         return self.job
 
     def stop(self) -> None:
         if self.job:
-            log.info("Hunt stopped at building #%d.", self.job["building"])
+            log.info("Hunt stopped (%d buildings in turns).", len(self.job["todo"]))
         self.job = None
 
     def run(self) -> None:
-        """Building after building until done or stopped. Leaving the game ends this call; the next one carries on."""
+        """A first look at each building, then turns until all are done or a stop. Leaving the game ends this call;
+        the next one carries on."""
 
         def check() -> None:
             if not self.job:
@@ -305,20 +308,26 @@ class Hunter:
         self.game.check = check
         try:
             while job := self.job:
-                try:
-                    if not (name := self.open_building(job["building"])):
+                todo, number = job["todo"], job["building"]
+                if number is None:
+                    if not todo:
                         self.finish("every building done")
                         return
-                    self.building(f"{name} #{job['building']}")
+                    number = next(iter(todo))
+                entry = todo.get(number) or {"since": time.time(), "drawn": 0, "check": True, "fails": 0}
+                try:  # one round of applicants unless no other building waits
+                    done = self.visit(number, entry, job["building"] is not None or any(n != number for n in todo))
+                    entry["fails"] = 0
                 except TaskError as e:
-                    log.info("Hunt: building #%d: %s", job["building"], e)
-                    job["fails"] += 1
-                    if job["fails"] < 3:
-                        continue
-                    log.info("Hunt: building #%d skipped after 3 failures in a row.", job["building"])
-                job["fails"], job["building"] = 0, job["building"] + 1
-                if job["only"]:
-                    self.finish(f"building #{job['only']} finished")
+                    log.info("Hunt: building #%d: %s", number, e)
+                    entry["fails"] += 1
+                    if done := entry["fails"] >= 3:
+                        log.info("Hunt: building #%d skipped after 3 failures in a row.", number)
+                if job["building"] is not None and (done or not entry["fails"]):  # a first look failed: again
+                    job["building"] = None if done is None or job["only"] else number + 1
+                todo.pop(number, None)
+                if done is False:
+                    todo[number] = entry  # to the back of the turns
         except UnsafeError as e:
             log.warning("SAFETY: hunt stopped: %s", e)
             self.job = None
@@ -429,9 +438,13 @@ class Hunter:
         return name
 
     # ------------------------------------------------------------------ a building's workers
-    def building(self, name: str) -> None:
-        """The open building: workers below the wanted stars replaced and empty places filled, one at a time."""
-        game, began = self.game, time.time()
+    def visit(self, number: int, entry: dict[str, Any], once: bool) -> bool | None:
+        """Building #number: None past the end of the list. Its workers are looked at when entry says so (first, and
+        after a hire): True when none is below the wanted stars and no place is empty. Then applicants are drawn, one
+        round (once) or until one has the stars, who fills an empty place or replaces a worker."""
+        game, job = self.game, self.job
+        if not (name := self.open_building(number)):
+            return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
             raise TaskError("the building's kind is unreadable")
         self.screen = game.click(
@@ -441,33 +454,38 @@ class Hunter:
             self.screen,
         )
         try:
-            if kind.dialog != "Tenancy":  # staff's base value shows only in Applicants
+            if not (base := row_number(self.screen, kind.base, kind.value)):  # staff's shows only in Applicants
                 self.open_applicants(kind)
-            base = row_number(self.screen, kind.base, kind.value)
-            self.screen = game.go(kind.dialog, self.screen)
-            if not base:
-                raise TaskError("the base value is unreadable")
-            while True:
+                if not (base := row_number(self.screen, kind.base, kind.value)):
+                    raise TaskError("the base value is unreadable")
+            if entry["check"]:
+                self.screen = game.go(kind.dialog, self.screen)
                 bad, taken = self.first_below(kind, base), slots(self.screen)
-                empty = taken is not None and taken[0] < taken[1]
-                if not bad and not empty:
-                    log.info("Hunt: %s is done (%.1f h).", name, (time.time() - began) / 3600)
-                    return
-                self.replace(kind, base, None if empty else bad, name)
+                if not bad and not (taken and taken[0] < taken[1]):
+                    log.info("Hunt: %s #%d is done.", name, number)
+                    return True
+                entry["check"] = False
+            if screen_name(self.screen) != "Applicants":
+                self.open_applicants(kind)
+            drawn = sum(job["applicants"].values())
+            good = self.find_applicant(kind, base, once)
+            entry["drawn"] += sum(job["applicants"].values()) - drawn
+            if good:
+                entry["check"] = True  # looked at again next time, whatever happens now
+                self.replace(kind, base, good, f"{name} #{number}", entry)
+            return False
         finally:
             with suppress(TaskError):
                 self.screen = game.go("Manage", self.screen)
 
-    def replace(self, kind: Kind, base: float, bad: Card | None, where: str) -> None:
-        """An applicant with the wanted stars found first; only then is a worker below them let go, and one hired."""
-        game, job, began = self.game, self.job, time.time()
-        drawn = sum(job["applicants"].values())
-        self.open_applicants(kind)
-        good = self.find_applicant(kind, base)
-        if bad:
-            self.screen = game.go(kind.dialog, self.screen)
+    def replace(self, kind: Kind, base: float, good: Card, where: str, entry: dict[str, Any]) -> None:
+        """The applicant found fills an empty place, or replaces the first worker below the wanted stars, let go only
+        now: one at a time."""
+        game = self.game
+        self.screen = game.go(kind.dialog, self.screen)
+        if (taken := slots(self.screen)) is None or taken[0] >= taken[1]:
             if not (bad := self.first_below(kind, base)):
-                raise TaskError("the worker to replace is gone")
+                raise TaskError("no worker to replace")
 
             def remove(s: Screen) -> Box | None:
                 same = [c for c in cards(s, kind, base) if c.value == bad.value and c.below(self.stars)]
@@ -476,14 +494,14 @@ class Hunter:
 
             self.screen = game.click(f"remove {bad.name}", remove, slot_change(slots(self.screen), -1), self.screen, 2)
             log.info("Hunt: %s: removed %s (%s*).", where, bad.name, bad.stars)
-            self.open_applicants(kind)
+        self.open_applicants(kind)
         accept = lambda s: next((c.button for c in cards(s, kind, None, "~^Accept$") if c.same(good, 1)), None)
         self.screen = game.screen(thorough=True)
         self.screen = game.click(f"Accept {good.name}", accept, slot_change(slots(self.screen), 1), self.screen, 2)
-        job["hired"] += 1
-        hours, drawn = (time.time() - began) / 3600, sum(job["applicants"].values()) - drawn
+        self.job["hired"] += 1
+        hours, drawn = (time.time() - entry["since"]) / 3600, entry["drawn"]
         log.info("Hunt: %s: hired %s (%s*) after %.1f h and %d applicants.", where, good.name, good.stars, hours, drawn)
-        self.screen = game.go(kind.dialog, self.screen)
+        entry["since"], entry["drawn"] = time.time(), 0
 
     def open_applicants(self, kind: Kind) -> None:
         hire = lambda s: next(iter(find_all(s, kind.hire)), None)
@@ -524,17 +542,18 @@ class Hunter:
         return None
 
     # ------------------------------------------------------------------ applicants
-    def find_applicant(self, kind: Kind, base: float) -> Card:
-        """Draw applicants until one has the wanted stars, seen on two reads: no time limit. They are listed best
-        first; while the first is below the bar Deny All clears the list, but it keeps those as good as the worst
-        staff, denied one by one. New ones come every 3-5 s: that, not reading, sets the pace."""
+    def find_applicant(self, kind: Kind, base: float, once: bool) -> Card | None:
+        """An applicant with the wanted stars, seen on two reads. They are listed best first; while the first is below
+        the bar Deny All clears the list, but it keeps those as good as the worst staff, denied one by one. Once: one
+        round, None when the list is cleared or empty (a minute at most); otherwise no time limit."""
         game, job = self.game, self.job
         applicants = lambda s: sorted(cards(s, kind, base, "~^Accept$"), key=lambda c: c.value_box.cy)
         good = lambda c: c.stars is not None and c.stars >= self.stars
         counted: set[str] = set()
         kept, fails = None, 0
         self.screen = game.screen(thorough=True)
-        while True:
+        deadline = time.monotonic() + (60 if once else float("inf"))
+        while time.monotonic() < deadline:
             listed = applicants(self.screen)
             for c in (c for c in listed if c.stars and c.key not in counted):
                 counted.add(c.key)
@@ -546,6 +565,8 @@ class Hunter:
                 if best := max(filter(good, applicants(self.screen)), key=lambda c: c.stars, default=None):
                     return best
                 continue
+            if once and not listed:
+                return None
             try:
                 if (
                     listed
@@ -553,7 +574,9 @@ class Hunter:
                     and not (kept and listed[0].same(kept))
                     and find_deny_all(self.screen)
                 ):
-                    kept = self.deny_all(applicants) or kept
+                    if not (left := self.deny_all(applicants)) and once:
+                        return None
+                    kept = left or kept
                 elif bad := next((c for c in listed if c.below(self.stars)), None):
                     self.deny(applicants, bad)
                 else:  # the list is refilling, or OCR missed: look again
@@ -564,6 +587,7 @@ class Hunter:
                 if (fails := fails + 1) >= 5:
                     raise TaskError(f"denying keeps failing: {e}") from e
                 self.screen = game.screen(thorough=True)
+        return None
 
     def deny_all(self, applicants: Callable[[Screen], list[Card]]) -> Card | None:
         """Deny All while everyone listed is below the bar. The first one must be gone after; one it keeps is returned,

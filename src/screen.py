@@ -84,7 +84,8 @@ def edit_distance(a: str, b: str) -> int:
 
 def find_all(screen: Screen, target: str) -> list[Box]:
     """'~Label' matches whole words in canonical form ('~^' at the line's start, '$' at its end; 7+ characters may be
-    one off); anything else is a case-insensitive regex. Each match is the matching part of its line."""
+    one off; without '$', also run into what follows: 'BaseRent-$500,000'); anything else is a case-insensitive regex.
+    Each match is the matching part of its line."""
     found = []
     for line in screen.lines:
         if not target.startswith("~"):
@@ -92,12 +93,15 @@ def find_all(screen: Screen, target: str) -> list[Box]:
             continue
         want = canon(target.strip("~^$"))
         slack = int(len(want) >= 7)
+        sizes = range(len(want) - slack, len(want) + slack + 1)
         words = [(m.start(), m.end(), w) for m in re.finditer(r"\S+", line.text) if (w := canon(m[0]))]
         for i in range(min(1, len(words)) if target.startswith("~^") else len(words)):
             run = ""
             for j in range(i, len(words)):
                 run += words[j][2]
                 if len(run) > len(want) + slack:
+                    if not target.endswith("$") and min(edit_distance(run[:n], want) for n in sizes) <= slack:
+                        found.append(line.part(words[i][0], words[j][1]))
                     break
                 if (j == len(words) - 1 or not target.endswith("$")) and edit_distance(run, want) <= slack:
                     found.append(line.part(words[i][0], words[j][1]))
