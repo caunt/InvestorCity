@@ -40,7 +40,7 @@ class Kind(NamedTuple):
 
 
 _STAFF = ("RetailShop", "~Fire$", r"\bRec[a-z0-9|]{2,5}t\W*$", r"\+?[\dOoIl|]+\s*/\s*min", "~^Base Production")
-_TAB = r"^(\S{1,2}\s+)?%s(\s*\S)?$"  # a tab's label: its icon may read in front, a "!" badge on it after
+_TAB = r"^(\S{1,2}\s*)?%s(\s*\S)?$"  # a tab's label: its icon may read in front ("oProduction"), a "!" badge after
 KINDS = (
     Kind(_TAB % "Rent[eo]rs", "Tenancy", "~Evict$", "~^Find Renters$", r"\$[\dOoIl|][\d,.OoIl|]*", "~^Base Rent"),
     Kind(_TAB % "Reta[il1|]{2}", *_STAFF),
