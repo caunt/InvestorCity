@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from statistics import fmean
 from typing import Any, NamedTuple
@@ -23,6 +23,7 @@ from .screen import Box, Screen, canon, edit_distance, find_all, number, stars
 log = logging.getLogger("investorcity")
 
 DENY, DENY_ALL = r"^\W*Den[yguvj]\W*$", r"^\W*De[nmr][yguvj]\W*A[l1I|!]{2}\W*$"
+REFILL = 27  # seconds for an applicant list to fill again: ~9 places, a new applicant every ~3 s
 NAME = re.compile(r"^[A-Za-z][A-Za-z'\-]{2,}( [A-Za-z0-9][A-Za-z0-9'\-]*)*$")
 
 
@@ -171,6 +172,28 @@ class Grid:
     thumb_x: float | None = None
 
 
+@dataclass
+class Walk:
+    """What walking the building list taught, kept for the next walk: each place counted in the whole list (column,
+    y), in reading order, and the scroll bar's thumb as the measure of scrolling: where it was at a known offset, and
+    the thumb pixels moved for list pixels moved."""
+
+    grid: tuple[float, ...]
+    thumb: float | None  # at offset
+    offset: float = 0.0
+    pitch: float = 0.0
+    seen: list[tuple[int, float]] = field(default_factory=list)
+    moved: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    rate = property(lambda w: w.moved[1] / w.moved[0] if w.moved[0] > 100 and w.moved[1] > 3 else None)
+
+    def next(self) -> tuple[int, float]:
+        """Where the next place to count must be: right of the last one counted, or the next row's first."""
+        if not self.seen:
+            return 0, 0.0
+        column, y = self.seen[-1]
+        return (1, y) if column == 0 else (0, y + self.pitch)
+
+
 class Place(NamedTuple):
     box: Box
     column: int
@@ -183,7 +206,7 @@ def places(screen: Screen, grid: Grid) -> list[Place]:
         b
         for b in screen.lines
         if grid.left < b.cx < grid.right and grid.top < b.cy < grid.bottom
-        if grid.text * 0.95 <= b.h <= grid.text * 2.5 and NAME.match(b.text.strip())
+        if grid.text * 0.8 <= b.h <= grid.text * 2.5 and NAME.match(b.text.strip())
     ]
     found = []
     for n in names:
@@ -260,11 +283,15 @@ def scroll_thumb(screen: Screen, grid: Grid) -> float | None:
                 if min(8, 0.6 * grid.text) <= i - start <= max(20, 1.2 * grid.text):
                     hits.append((x, y0 + (start + i) / 2))
                 start = None
-    square = max(([h for h in hits if abs(h[1] - y) <= 2] for _, y in hits), key=len, default=[])
-    if len(square) < 3 or max(h[0] for h in square) - min(h[0] for h in square) > max(14, 0.9 * grid.text):
+    squares = [
+        g
+        for g in ([h for h in hits if abs(h[1] - y) <= 2] for _, y in hits)
+        if len(g) >= 3
+        and max(h[0] for h in g) - min(h[0] for h in g) <= max(14, 0.9 * grid.text)  # not a bar
+        and (grid.thumb_x is None or abs(fmean(h[0] for h in g) - grid.thumb_x) <= 5)  # it stays in its column
+    ]
+    if not (square := max(squares, key=len, default=None)):
         return None
-    if grid.thumb_x is not None and abs(fmean(h[0] for h in square) - grid.thumb_x) > 5:
-        return None  # the thumb stays in its column
     grid.thumb_x = fmean(h[0] for h in square)
     return fmean(h[1] for h in square)
 
@@ -275,6 +302,8 @@ class Hunter:
 
     def __init__(self, game: Game) -> None:
         self.game, self.job, self.screen, self.stars = game, None, None, 6
+        self.walk: Walk | None = None
+        self.round_trip = 0.0  # the last visit for one round of applicants, in seconds
 
     def start(self, stars: int = 6, building: int | None = None) -> dict[str, Any]:
         self.stars, self.job = (
@@ -285,10 +314,12 @@ class Hunter:
                 "building": building or 1,
                 "todo": {},
                 "hired": 0,
+                "failing": 0,
                 "applicants": {},
                 "started": time.time(),
             },
         )
+        self.walk = None  # buildings may have been bought or sold since
         log.info("Hunt for %d* workers started (%s).", stars, f"building #{building}" if building else "every building")
         return self.job
 
@@ -298,8 +329,10 @@ class Hunter:
         self.job = None
 
     def run(self) -> None:
-        """A first look at each building, then turns until all are done or a stop. Leaving the game ends this call;
-        the next one carries on."""
+        """A first look at each building, then turns until all are done or a stop: one round of applicants at each
+        while a visit takes less than a list needs to refill, else drawing on in one building until its hire. Leaving
+        the game ends this call; the next one carries on. Visits failing in a row (a mouse held by the camera, a
+        stuck screen) restart Roblox."""
 
         def check() -> None:
             if not self.job:
@@ -315,14 +348,21 @@ class Hunter:
                         return
                     number = next(iter(todo))
                 entry = todo.get(number) or {"since": time.time(), "drawn": 0, "check": True, "fails": 0}
-                try:  # one round of applicants unless no other building waits
-                    done = self.visit(number, entry, job["building"] is not None or any(n != number for n in todo))
-                    entry["fails"] = 0
+                others = any(n != number for n in todo)
+                try:
+                    done = self.visit(
+                        number, entry, job["building"] is not None or (others and self.round_trip < REFILL)
+                    )
+                    entry["fails"] = job["failing"] = 0
                 except TaskError as e:
                     log.info("Hunt: building #%d: %s", number, e)
-                    entry["fails"] += 1
+                    entry["fails"], job["failing"] = entry["fails"] + 1, job["failing"] + 1
                     if done := entry["fails"] >= 3:
                         log.info("Hunt: building #%d skipped after 3 failures in a row.", number)
+                    if job["failing"] >= 4:
+                        log.info("Hunt: 4 visits in a row failed: restarting Roblox.")
+                        job["failing"] = 0
+                        self.game.windows.stop()
                 if job["building"] is not None and (done or not entry["fails"]):  # a first look failed: again
                     job["building"] = None if done is None or job["only"] else number + 1
                 todo.pop(number, None)
@@ -347,15 +387,18 @@ class Hunter:
             seen,
         )
 
-    def wheel_to_end(self, x: float, y: float, up: bool, probe: Callable[[], Any]) -> None:
-        """One notch at a time until two move nothing. The game keeps scroll past an end and swallows the next notches,
-        so until the list has moved once, it takes 8 still notches to be sure."""
-        last, still, moved = probe(), 0, False
+    def wheel_to_end(self, x: float, y: float, up: bool, probe: Callable[[], list[float]], slack: float = 40) -> None:
+        """One notch at a time until two in a row move nothing (what probe measures, within slack: past an end a notch
+        still stretches the list a little). Notches past an end go to the camera: up ones zoom it in, and in first
+        person Roblox holds the mouse in the middle, so no more of them than that."""
+        last, still = probe(), 0
         for _ in range(80):
-            if still >= (2 if moved else 8):
+            if still >= 2:
                 return
             self.game.vnc.wheel(x, y, up)
-            still, moved = (still + 1, moved) if (current := probe()) == last else (0, True)
+            if len(current := probe()) == len(last):  # else measured another way: proves nothing
+                same = all(abs(a - b) <= slack for a, b in zip(current, last, strict=True))
+                still = still + 1 if same else 0
             last = current
 
     def settled(self, grid: Grid) -> Screen:
@@ -368,9 +411,26 @@ class Hunter:
             previous = current
         return previous
 
+    def thumb(self, grid: Grid) -> float | None:
+        """The scroll bar's thumb once the list stops gliding: two looks in a row agree. None when three in a row miss
+        it (one miss is a frame mid-change)."""
+        last, misses = None, 0
+        for _ in range(12):
+            if (now := scroll_thumb(self.game.capture(), grid)) is None:
+                if (misses := misses + 1) >= 3:
+                    return None
+            elif last is not None and abs(now - last) < 0.5:
+                return now
+            else:
+                last, misses = now, 0
+            time.sleep(0.1)
+        return last
+
     def open_building(self, number: int) -> str:
-        """Scroll Manage to building #number from the top (equal names told apart by their place) and open it. Its
-        name, or "" past the end of the list."""
+        """Scroll Manage to building #number and open it; its name, or "" past the end of the list. Equal names are
+        told apart by their place, counted from the top in reading order, each only where the last one counted says
+        it must be. Places stay known with the thumb as the measure of scrolling, so a known building (or the last
+        known, to count on from) is scrolled to without reading on the way."""
         game = self.game
         self.screen = game.go("Manage")
         if not (grid := manage_grid(self.screen)):
@@ -378,43 +438,83 @@ class Hunter:
             if not (grid := manage_grid(self.screen)):
                 raise TaskError("the building list is unreadable")
         x, y = self.screen.left + (grid.left + grid.right) / 2, self.screen.top + (grid.top + grid.bottom) / 2
-        thumb = lambda: scroll_thumb(game.capture(), grid)
-        probe = (
-            lambda: f"{t:.0f}" if (t := thumb()) is not None else [round(p.box.cy) for p in places(game.screen(), grid)]
-        )
-        self.wheel_to_end(x, y, True, probe)
-        self.screen = self.settled(grid)
-        seen: list[tuple[int, float]] = []  # (column, place in the whole list)
-        offset, pitch, still, per_row, moved_px, moved_thumb = 0.0, None, 0, None, 0.0, 0.0
-        while still < 4:
-            if not (pitch := pitch or row_pitch(visible := places(self.screen, grid))):
-                raise TaskError("the building grid is unreadable")
-            for p in on_rows(visible, pitch):
-                if p.box.cy > grid.bottom - 0.25 * pitch:
-                    continue  # at the edge OCR keeps losing it; the next notch brings it in
-                if known := next(
-                    (s for s in seen if s[0] == p.column and abs(s[1] - p.box.cy - offset) < 0.4 * pitch), None
-                ):
-                    offset = known[1] - p.box.cy  # re-anchored: small errors don't add up
+        key, t, walk = (grid.left, grid.top, grid.right, grid.bottom), self.thumb(grid), self.walk
+        if (
+            not walk
+            or not walk.seen
+            or any(abs(a - b) > 6 for a, b in zip(walk.grid, key, strict=True))
+            or None in (t, walk.thumb)
+            or (abs(t - walk.thumb) > 1 and not walk.rate)
+        ):
+            if t is not None:
+                self.wheel_to_end(x, y, True, lambda: [t] if (t := self.thumb(grid)) is not None else [], 2)
+            else:
+                self.wheel_to_end(x, y, True, lambda: [p.box.cy for p in places(game.screen(), grid)])
+            walk = self.walk = Walk(key, t := self.thumb(grid))
+        offset = walk.offset + ((t - walk.thumb) / walk.rate if walk.rate and None not in (t, walk.thumb) else 0)
+        self.screen = game.screen() if t is not None else self.settled(grid)
+        visible, misses, still, down = places(self.screen, grid), 0, 0, False
+        for _ in range(200):
+            if visible is not None:
+                if screen_name(self.screen) != "Manage":  # never a notch on the game world: it zooms the camera
+                    raise TaskError("the building list closed")
+                if not (pitch := walk.pitch or row_pitch(visible)):
+                    raise TaskError("the building grid is unreadable")
+                walk.pitch, found = pitch, None
+                for p in on_rows(visible, pitch):
+                    if p.box.cy > grid.bottom - 0.25 * pitch:
+                        continue  # at the edge OCR keeps losing it; the next notch brings it in
+                    at, (column, expected) = p.box.cy + offset, walk.next()
+                    same = (i for i, (c, y0) in enumerate(walk.seen) if c == p.column and abs(y0 - at) < 0.4 * pitch)
+                    if (i := next(same, None)) is not None:
+                        offset = walk.seen[i][1] - p.box.cy  # re-anchored: small errors don't add up
+                    elif p.column == column and (
+                        abs(at - expected) < 0.4 * pitch if walk.seen else p.box.cy < grid.top + 1.5 * pitch
+                    ):  # the first is on the top row: the list was just wheeled to its top
+                        walk.seen.append((p.column, at))
+                        i = len(walk.seen) - 1
+                    found = p if i == number - 1 else found
+                walk.thumb, walk.offset = t, offset
+                if found and found.box.cy > grid.top + 0.3 * pitch:
+                    return self.open_card(grid, found, pitch)
+            known, pitch = number <= len(walk.seen), walk.pitch
+            view = (walk.seen[number - 1][1] if known else walk.next()[1]) - offset if walk.seen else grid.top
+            if not walk.seen or grid.top + 0.3 * pitch <= view <= grid.bottom - 0.25 * pitch:
+                if (misses := misses + 1) <= 2:  # in view, yet not read there: again, thoroughly
+                    self.screen = game.screen(thorough=True)
+                    visible = places(self.screen, grid)
                     continue
-                seen.append((p.column, p.box.cy + offset))
-                if len(seen) == number:
-                    return self.open_card(grid, p, pitch)
-            before = thumb()
-            game.vnc.wheel(x, y, False)
-            self.screen = self.settled(grid)
-            shift, after = scroll_shift(visible, places(self.screen, grid)), thumb()
-            thumb_moved = after - before if before is not None and after is not None else None
-            if thumb_moved is not None and shift is not None:
-                if per_row:  # whole rows the labels can't see
-                    shift += max(0, round((thumb_moved / per_row * pitch - shift) / pitch)) * pitch
-                if shift > 20 and thumb_moved > 1:
-                    moved_px, moved_thumb = moved_px + shift, moved_thumb + thumb_moved
-                    per_row = moved_thumb / moved_px * pitch
-            moved = (shift or 0) >= 3 or (thumb_moved or 0) > 1.5
-            still = 0 if moved else still + 1
-            offset += shift if moved and shift else 0
-        return ""
+                if known or not walk.seen or any(p.box.cy > view + 0.5 * pitch for p in visible):
+                    self.walk = None
+                    raise TaskError("lost its place in the building list")
+                # nothing there or after it: the list's end, if it no longer moves down
+            up, before = view < grid.top + 0.3 * pitch, t
+            far = walk.rate is not None and t is not None and not grid.top - pitch < view < grid.bottom + pitch
+            game.vnc.wheel(x, y, up, pause=0.1)
+            t = self.thumb(grid)
+            turned, misses = (t - before if t is not None and before is not None else None), 0
+            if turned is not None and abs(turned) < 0.3:  # nothing moved (a notch past an end): nothing to read
+                moved = False
+            elif far and turned is not None:  # nothing to read on the way
+                offset, visible, moved = offset + turned / walk.rate, None, abs(turned) > 1.5
+            else:
+                self.screen = game.screen() if t is not None else self.settled(grid)
+                now = places(self.screen, grid)
+                shift = scroll_shift(visible, now) if visible is not None and not up else None
+                if shift is not None and turned is not None:
+                    if walk.rate:  # whole rows the labels can't see
+                        shift += max(0, round((turned / walk.rate - shift) / pitch)) * pitch
+                    if shift > 20 and turned > 1:
+                        walk.moved[0] += shift
+                        walk.moved[1] += turned
+                move = shift if shift is not None else turned / walk.rate if turned is not None and walk.rate else 0
+                moved, visible = abs(move) >= 3 or abs(turned or 0) > 1.5, now
+                offset += move if moved else 0
+            if not known and not up:  # counting on: the list's end is where it stops moving
+                still, down = (0, True) if moved else (still + 1, down)
+                if still >= (4 if down else 10):
+                    return ""
+        raise TaskError(f"building #{number} not reached")
 
     def open_card(self, grid: Grid, place: Place, pitch: float) -> str:
         """Click the building card's picture (or, cut off by the list's top, its part above the name)."""
@@ -442,7 +542,7 @@ class Hunter:
         """Building #number: None past the end of the list. Its workers are looked at when entry says so (first, and
         after a hire): True when none is below the wanted stars and no place is empty. Then applicants are drawn, one
         round (once) or until one has the stars, who fills an empty place or replaces a worker."""
-        game, job = self.game, self.job
+        game, job, began, plain = self.game, self.job, time.monotonic(), once and not entry["check"]
         if not (name := self.open_building(number)):
             return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
@@ -458,7 +558,7 @@ class Hunter:
                 self.open_applicants(kind)
                 if not (base := row_number(self.screen, kind.base, kind.value)):
                     raise TaskError("the base value is unreadable")
-            if entry["check"]:
+            if entry["check"]:  # not a plain round trip
                 self.screen = game.go(kind.dialog, self.screen)
                 bad, taken = self.first_below(kind, base), slots(self.screen)
                 if not bad and not (taken and taken[0] < taken[1]):
@@ -471,12 +571,14 @@ class Hunter:
             good = self.find_applicant(kind, base, once)
             entry["drawn"] += sum(job["applicants"].values()) - drawn
             if good:
-                entry["check"] = True  # looked at again next time, whatever happens now
+                plain, entry["check"] = False, True  # looked at again next time, whatever happens now
                 self.replace(kind, base, good, f"{name} #{number}", entry)
             return False
         finally:
             with suppress(TaskError):
                 self.screen = game.go("Manage", self.screen)
+                if plain:  # one round of applicants, no look at the workers, no hire
+                    self.round_trip = time.monotonic() - began
 
     def replace(self, kind: Kind, base: float, good: Card, where: str, entry: dict[str, Any]) -> None:
         """The applicant found fills an empty place, or replaces the first worker below the wanted stars, let go only
@@ -524,7 +626,7 @@ class Hunter:
         if (taken and taken[0] <= len(in_view)) or (not taken and not in_view):
             return None  # everyone is in view
         values = re.compile(kind.value, re.IGNORECASE)
-        signature = lambda s: ",".join(f"{b.text}@{b.cy:.0f}" for b in s.lines if values.search(b.text))
+        signature = lambda s: [b.cy for b in s.lines if values.search(b.text)]
         x, y = (
             (fmean(c.value_box.cx for c in in_view), fmean(c.value_box.cy for c in in_view))
             if in_view
@@ -538,7 +640,9 @@ class Hunter:
                 return found
             sign = signature(self.screen)
             game.vnc.wheel(x, y, False)
-            moved, still = (True, 0) if signature(game.screen()) != sign else (moved, still + 1)
+            now = signature(game.screen())
+            same = len(now) == len(sign) and all(abs(a - b) <= 3 for a, b in zip(now, sign, strict=True))
+            moved, still = (moved, still + 1) if same else (True, 0)
         return None
 
     # ------------------------------------------------------------------ applicants
@@ -551,7 +655,6 @@ class Hunter:
         good = lambda c: c.stars is not None and c.stars >= self.stars
         counted: set[str] = set()
         kept, fails = None, 0
-        self.screen = game.screen(thorough=True)
         deadline = time.monotonic() + (60 if once else float("inf"))
         while time.monotonic() < deadline:
             listed = applicants(self.screen)
@@ -576,6 +679,9 @@ class Hunter:
                 ):
                     if not (left := self.deny_all(applicants)) and once:
                         return None
+                    if not left:
+                        time.sleep(1)  # the new list comes 2-4 s later
+                        self.screen = game.screen()
                     kept = left or kept
                 elif bad := next((c for c in listed if c.below(self.stars)), None):
                     self.deny(applicants, bad)
@@ -609,8 +715,6 @@ class Hunter:
                 raise
             log.info("Hunt: Deny All keeps %s (%s*); denying it by itself.", first[0].name, first[0].stars)
             return first[0]
-        time.sleep(1)  # the new list comes 2-4 s later
-        self.screen = self.game.screen()
         return None
 
     def deny(self, applicants: Callable[[Screen], list[Card]], bad: Card) -> None:

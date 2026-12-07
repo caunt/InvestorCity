@@ -21,6 +21,7 @@ BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
 DIALOG = r"^(buy|purchase|get robux|buy robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
 NEVER = ("Sell", "Leave", "Respawn", "Delete", "Demolish", "Evict All", "Select")
+STILL = 0.03  # the share of pixels that may change between two frames of a still game: its world moves behind
 
 
 class TaskError(Exception):
@@ -125,6 +126,20 @@ def gone(target: str) -> Callable[[Screen], bool]:
     return lambda s: not has(s, target)
 
 
+def changed(a: Screen, b: Screen, box: Box | None = None) -> float:
+    """The share of pixels (every second one looked at) that changed between two captures, or in a box of them."""
+    x, y = np.asarray(a.image, dtype=np.int16), np.asarray(b.image, dtype=np.int16)
+    if x.shape != y.shape:
+        return 1.0
+    if box:
+        x0, y0 = max(0, int(box.x)), max(0, int(box.y))
+        x, y = (
+            x[y0 : int(box.bottom) + 1, x0 : int(box.right) + 1],
+            y[y0 : int(box.bottom) + 1, x0 : int(box.right) + 1],
+        )
+    return float((np.abs(x[::2, ::2] - y[::2, ::2]).max(axis=2) > 24).mean()) if x.size else 1.0
+
+
 def color_patch(screen: Screen, area: Box, test: Callable[[np.ndarray], np.ndarray]) -> Box | None:
     """Where the pixels in `area` whose RGB passes `test` are (every second one looked at)."""
     x0, y0 = max(0, int(area.x)), max(0, int(area.y))
@@ -172,33 +187,43 @@ class Game:
         image = desktop.crop((left, top, min(desktop.width, w["x"] + w["w"]), min(desktop.height, w["y"] + w["h"])))
         return Screen([], image, left, top)
 
-    def read(self, thorough: bool = False) -> Screen:
-        self.last = self.capture()
+    def settle(self, timeout: float = 2.5) -> Screen:
+        """A capture once the window stops changing (animations take a frame or two), not read yet."""
+        last, deadline = self.capture(), time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            if changed(last, now := self.capture()) < STILL:
+                return now
+            last = now
+        return last
+
+    def read(self, thorough: bool = False, capture: Screen | None = None) -> Screen:
+        self.last = capture or self.capture()
         self.last.lines = self.ocr.read(self.last.image, thorough)
         return self.last
 
-    def screen(self, thorough: bool = False) -> Screen:
+    def screen(self, thorough: bool = False, settle: bool = False) -> Screen:
         """A read inside a task: a disconnect or a stop ends the task at once."""
-        if disconnected(screen := self.read(thorough)):
+        if disconnected(screen := self.read(thorough, self.settle() if settle else None)):
             raise StoppedError("disconnected")
         self.check()
         return screen
 
     def wait(self, until: Callable[[Screen], bool], reads: int = 1, timeout: float = 12) -> Screen | None:
-        """Read until `until` holds `reads` times in a row, or the time is up after 3 reads. Every other read, and every
-        read after a success, is thorough: one OCR miss must not look like something gone."""
+        """Read the still window until `until` holds `reads` times in a row, or the time is up after 3 reads. A read
+        after one that did not hold is thorough: one OCR miss must not look like something gone."""
         deadline, streak, n = time.monotonic() + timeout, 0, 0
         while True:
             n += 1
             late = time.monotonic() >= deadline
-            if until(screen := self.screen(thorough=late or streak > 0 or n % 2 == 0)):
+            if until(screen := self.screen(thorough=late or (n > 1 and not streak), settle=True)):
                 if (streak := streak + 1) >= reads:
                     return screen
             elif late and n >= 3:
                 return None
             else:
                 streak = 0
-                time.sleep(0.5)
+                time.sleep(0.3)
 
     def unsafe(self, screen: Screen, box: Box) -> str | None:
         """Why clicking the middle of `box` could spend Robux or break something, if it could."""
@@ -250,6 +275,13 @@ class Game:
             if not (box := where(screen) or where(screen := self.screen(thorough=True))):
                 raise TaskError(f"'{what}' is not on screen")
             for _ in range(3):
+                time.sleep(0.2)
+                frame = self.capture()  # around it unchanged since the read: still, and the read still holds
+                if (
+                    changed(screen, frame) < STILL
+                    and changed(screen, frame, Box(box.cx - 60, box.cy - 60, 120, 120)) < 0.005
+                ):
+                    break
                 if again := where(seen := self.screen()) or where(seen := self.screen(thorough=True)):
                     still = abs(again.cx - box.cx) <= settle and abs(again.cy - box.cy) <= settle
                     screen, box = seen, again
@@ -356,13 +388,18 @@ class Game:
             self.go("Main")
 
     def anti_idle(self) -> None:
-        """A right-click on open game world, away from all text, so Roblox's 20-minute idle kick never comes."""
+        """A right-click on open game world, away from all text, so Roblox's 20-minute idle kick never comes, and the
+        camera zoomed out there: in first person Roblox holds the mouse in the middle, and no click lands."""
         screen = self.screen()
         margin = max(30, 0.065 * min(screen.width, 1.4 * screen.height))
-        for fx, fy in ((0.5, 0.5), (0.5, 0.32), (0.3, 0.4), (0.7, 0.4), (0.35, 0.62), (0.65, 0.62)):
+        spots = [(x / 10, y / 10) for x in range(2, 9) for y in range(3, 8)]  # the middle first
+        for fx, fy in sorted(spots, key=lambda f: (f[0] - 0.5) ** 2 + (f[1] - 0.5) ** 2):
             spot = Box(screen.width * fx, screen.height * fy, 0, 0)
             if not any(b.near(spot.x, spot.y, margin) for b in screen.lines) and not self.unsafe(screen, spot):
                 self.tap(screen, spot, "anti-idle", right=True)
+                for _ in range(10):
+                    self.vnc.wheel(screen.left + spot.x, screen.top + spot.y, False, pause=0.1)
+                self.vnc.pointer(screen.left + screen.width / 2, screen.top + 12)
                 log.info("Anti-idle: right-clicked the game world at %.0f,%.0f.", spot.x, spot.y)
                 return
         raise TaskError("no open game world on screen for the anti-idle click")
