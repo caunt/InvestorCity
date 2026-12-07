@@ -194,7 +194,8 @@ class Agent:
         packed = base64.b64encode(gzip.compress(self._script.encode())).decode()
         bootstrap = (
             "$s = [IO.StreamReader]::new([IO.Compression.GZipStream]::new([IO.MemoryStream]::new("
-            f"[Convert]::FromBase64String('{packed}')), 0)).ReadToEnd(); & ([scriptblock]::Create($s)) -Port {self.port}"
+            f"[Convert]::FromBase64String('{packed}')), [IO.Compression.CompressionMode]::Decompress)).ReadToEnd(); "
+            f"& ([scriptblock]::Create($s)) -Port {self.port}"
         )
         argument = f'--headless powershell -NoProfile -ExecutionPolicy Bypass -Command "{bootstrap}"'.replace("'", "''")
         self.guest.run(_START.replace("{port}", str(self.port)).replace("{argument}", argument))
