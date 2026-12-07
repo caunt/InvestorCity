@@ -574,9 +574,9 @@ class Hunter:
             return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
             raise TaskError("the building's kind is unreadable")
-        self.screen = game.click(  # a wide tab whose icon OCR reads or not: its middle moves a little
+        self.screen = game.click(  # the lowest: the tab, not a title above it; its icon read or not moves it a little
             kind.pane,
-            lambda s: next(iter(find_all(s, kind.pane)), None),
+            lambda s: max(find_all(s, kind.pane), key=lambda b: b.cy, default=None),
             lambda s: screen_name(s) == kind.dialog,
             self.screen,
             settle=16,
