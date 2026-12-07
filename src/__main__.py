@@ -67,7 +67,11 @@ class Watchdog:
             return
         try:
             screen = self.game.read()
-        except (TaskError, StoppedError):  # no window yet, or another one in front
+        except StoppedError:  # Roblox without a window: starting, or stuck in the background
+            if time.monotonic() - self.seen_at > 120:
+                self.restart("Roblox has no window")
+            return
+        except TaskError:  # another window in front
             screen = None
         if screen and disconnected(screen):
             self.disconnected(screen)
