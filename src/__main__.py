@@ -1,5 +1,6 @@
 """python -m investorcity: keeps Roblox in Investor City, with an HTTP API on port 8080 inside the container:
-GET /status, GET /screenshot, POST /hunt?stars=6&building=N (building optional: all of them), DELETE /hunt."""
+GET /status, GET /screenshot, POST /hunt?renters=6&workers=5&building=N (each optional; no building: every one),
+DELETE /hunt."""
 
 import io
 import logging
@@ -147,8 +148,8 @@ def api(dog: Watchdog) -> FastAPI:
         return Response(png.getvalue(), media_type="image/png")
 
     @app.post("/hunt")
-    def hunt(stars: int = 6, building: int | None = None) -> dict[str, Any]:
-        return dog.hunter.start(stars, building)
+    def hunt(renters: int = 6, workers: int = 5, building: int | None = None) -> dict[str, Any]:
+        return dog.hunter.start(renters, workers, building)
 
     @app.delete("/hunt")
     def stop() -> None:

@@ -1,6 +1,7 @@
-"""The hunt, run only when asked for: in every building (or one), each renter or staff member below the wanted stars is
-replaced by an applicant who has them, one at a time, drawing applicants for as long as that takes. Applicants come
-slowly, but to every building at once: the buildings that need someone are visited in turns, one round drawn at each.
+"""The hunt, run only when asked for: in every building (or one), each renter below the stars wanted for renters, or
+staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing applicants
+for as long as that takes. Applicants come to every building at once: the buildings that need someone are visited in
+turns while a visit is quicker than a list refills, else the hunt stays in one until its hire.
 
 Rentals open Tenancy (renters, Evict, "Find Renters"); shops, research facilities and venues open a dashboard (staff,
 Fire, "Recruit"). Both lead to Applicants, listed best first, where Deny All draws a new list."""
@@ -23,7 +24,7 @@ from .screen import Box, Screen, canon, edit_distance, find_all, number, stars
 log = logging.getLogger("investorcity")
 
 DENY, DENY_ALL = r"^\W*Den[yguvj]\W*$", r"^\W*De[nmr][yguvj]\W*A[l1I|!]{2}\W*$"
-REFILL = 39  # seconds for an applicant list to fill again: ~9 places, ~14 new applicants a minute (measured)
+REFILL = 18  # seconds for an applicant list to fill again: ~9 places, ~30 new applicants a minute (filmed live)
 NAME = re.compile(r"^[A-Za-z][A-Za-z'\-]{2,}( [A-Za-z0-9][A-Za-z0-9'\-]*)*$")
 
 
@@ -323,26 +324,25 @@ class Hunter:
     to look at next (None once all were), and the ones that need someone, in turn order."""
 
     def __init__(self, game: Game) -> None:
-        self.game, self.job, self.screen, self.stars = game, None, None, 6
+        self.game, self.job, self.screen, self.stars = game, None, None, 6  # stars: wanted in the building at hand
         self.walk: Walk | None = None
         self.round_trip = 0.0  # the last visit for one round of applicants, in seconds
 
-    def start(self, stars: int = 6, building: int | None = None) -> dict[str, Any]:
-        self.stars, self.job = (
-            stars,
-            {
-                "stars": stars,
-                "only": building,
-                "building": building or 1,
-                "todo": {},
-                "hired": 0,
-                "failing": 0,
-                "applicants": {},
-                "started": time.time(),
-            },
-        )
+    def start(self, renters: int = 6, workers: int = 5, building: int | None = None) -> dict[str, Any]:
+        self.job = {
+            "renters": renters,
+            "workers": workers,
+            "only": building,
+            "building": building or 1,
+            "todo": {},
+            "hired": 0,
+            "failing": 0,
+            "applicants": {},
+            "started": time.time(),
+        }
         self.walk = None  # buildings may have been bought or sold since
-        log.info("Hunt for %d* workers started (%s).", stars, f"building #{building}" if building else "every building")
+        where = f"building #{building}" if building else "every building"
+        log.info("Hunt for %d* renters and %d* workers started (%s).", renters, workers, where)
         return self.job
 
     def stop(self) -> None:
@@ -574,6 +574,7 @@ class Hunter:
             return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
             raise TaskError("the building's kind is unreadable")
+        self.stars = job["renters"] if kind is KINDS[0] else job["workers"]
         self.screen = game.click(  # the lowest: the tab, not a title above it; its icon read or not moves it a little
             kind.pane,
             lambda s: max(find_all(s, kind.pane), key=lambda b: b.cy, default=None),
