@@ -79,6 +79,6 @@ hunting, hires, applicants seen per rating) are logged after every building.
 ## Development
 
 ```sh
-uv venv -p 3.13 && uv pip install -e '.[dev]'
+uv venv -p 3.12 && uv pip install -e '.[dev]'
 ruff check . && pytest
 ```

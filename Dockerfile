@@ -18,18 +18,19 @@ ENV VERSION="core11" \
     API_PORT="8080" \
     STATE_DIR="/storage/investorcity"
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3-venv \
- && rm -rf /var/lib/apt/lists/*
-
-# RapidOCR is installed without its opencv-python dependency (that one needs libGL); the headless OpenCV replaces it.
+# The watchdog's own Python 3.12, apart from the system's (dockur's Debian has 3.13, which rapidocr-onnxruntime does not
+# support). RapidOCR 1.4.4 is the version measured on real game screenshots; it is installed without its opencv-python
+# dependency (that one needs libGL) and the headless OpenCV replaces it. The last step proves OCR loads, models included.
+COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_NO_CACHE=1
 COPY pyproject.toml README.md /tmp/investorcity/
 COPY src /tmp/investorcity/src
-RUN python3 -m venv /opt/investorcity \
- && /opt/investorcity/bin/pip install --no-cache-dir /tmp/investorcity \
- && /opt/investorcity/bin/pip install --no-cache-dir --no-deps "rapidocr-onnxruntime>=1.4.4" \
- && /opt/investorcity/bin/pip install --no-cache-dir onnxruntime opencv-python-headless pyclipper shapely six pyyaml tqdm \
- && /opt/investorcity/bin/python -c "import rapidocr_onnxruntime, investorcity.api" \
+RUN uv python install 3.12 \
+ && uv venv -p 3.12 /opt/investorcity \
+ && uv pip install -p /opt/investorcity/bin/python /tmp/investorcity \
+ && uv pip install -p /opt/investorcity/bin/python --no-deps "rapidocr-onnxruntime==1.4.4" \
+ && uv pip install -p /opt/investorcity/bin/python onnxruntime opencv-python-headless pyclipper shapely six pyyaml tqdm \
+ && /opt/investorcity/bin/python -c "import investorcity.api; from rapidocr_onnxruntime import RapidOCR; RapidOCR()" \
  && rm -rf /tmp/investorcity
 
 # First-boot setup of a fresh Windows: dockur copies /oem to C:\OEM and runs install.bat once, after the install.

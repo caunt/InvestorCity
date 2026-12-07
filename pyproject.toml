@@ -3,7 +3,7 @@ name = "investorcity"
 version = "0.1.0"
 description = "Keeps a Roblox client in Investor City around the clock inside a dockur Windows VM, with an HTTP API."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.32",
@@ -33,7 +33,7 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 160
-target-version = "py313"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]
