@@ -17,7 +17,7 @@ from fastapi import FastAPI, Response
 from .game import Game, StoppedError, TaskError, UnsafeError, disconnected, popup, screen_name
 from .hunt import Hunter
 from .screen import Ocr, Screen, find_all
-from .vm import Desktop, Guest, UnavailableError, Vnc
+from .vm import UnavailableError, Vnc, Windows
 
 log = logging.getLogger("investorcity")
 
@@ -32,8 +32,8 @@ class Watchdog:
     Another device took the account: Reconnect after a minute, or after an hour when kicked again right after. No
     game screen for 10 min: a restart. Every ~10 min the income boost and an anti-idle click; a hunt once started."""
 
-    def __init__(self, desktop: Desktop, game: Game) -> None:
-        self.desktop, self.game, self.hunter = desktop, game, Hunter(game)
+    def __init__(self, windows: Windows, game: Game) -> None:
+        self.windows, self.game, self.hunter = windows, game, Hunter(game)
         self.state, self.error = "starting", ""
         self.attempts, self.failures = 0, 0
         now = time.monotonic()
@@ -61,8 +61,8 @@ class Watchdog:
         self.state = state
 
     def tick(self) -> None:
-        self.desktop.ensure()
-        if not self.desktop.running():
+        self.windows.ensure()
+        if not self.windows.running():
             self.launch("Roblox is not running")
             return
         try:
@@ -82,11 +82,11 @@ class Watchdog:
         self.attempts += 1
         self.seen_at, self.lost_at = now, None
         self.set_state(f"launching ({why}; attempt {self.attempts})")
-        self.desktop.launch(LINKS[(self.attempts - 1) % 2].format(PLACE))
+        self.windows.launch(LINKS[(self.attempts - 1) % 2].format(PLACE))
 
     def restart(self, why: str) -> None:
         self.set_state(f"restarting: {why}")
-        self.desktop.stop()
+        self.windows.stop()
         self.next_launch = time.monotonic() + 60 * BACKOFF[min(self.attempts, len(BACKOFF) - 1)]
 
     def disconnected(self, screen: Screen) -> None:
@@ -158,8 +158,8 @@ def main() -> None:
     logging.getLogger("paramiko").setLevel(logging.WARNING)
     ip = Path("/run/shm/qemu.ip")  # written by dockur
     host = ip.read_text().strip() if ip.exists() else "172.30.0.2"
-    desktop = Desktop(Guest(host, os.environ.get("USERNAME") or "Docker", os.environ.get("PASSWORD") or "admin"))
-    dog = Watchdog(desktop, Game(Vnc(), desktop, Ocr(threads=4)))
+    windows = Windows(host, os.environ.get("USERNAME") or "Docker", os.environ.get("PASSWORD") or "admin")
+    dog = Watchdog(windows, Game(Vnc(), windows, Ocr()))
     server = {"host": "0.0.0.0", "port": 8080, "log_level": "warning"}  # noqa: S104 -- the port is not published
     threading.Thread(target=uvicorn.run, args=(api(dog),), kwargs=server, daemon=True).start()
     dog.run()
