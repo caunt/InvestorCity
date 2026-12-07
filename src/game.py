@@ -316,9 +316,9 @@ class Game:
         raise TaskError(f"{target} not reached in 6 moves")
 
     def boost_stock(self, screen: Screen) -> tuple[Box | None, int | None]:
-        """The Income Boost card's "Use 1" (boost cards are stacked) and the count above it; a lone digit missed in
-        the whole read is read again by itself. Prices sit on its row, to the left, so they never qualify."""
-        titles, mine = find_all(screen, "~Boost$"), find_all(screen, "~^Income Boost$")
+        """The Income Boost card's "Use 1" (cards are stacked; titles may read "IncomeBoost") and the count above it,
+        a lone digit missed in the whole read read again alone. Prices sit left of "Use 1", so they never qualify."""
+        titles, mine = find_all(screen, "boost$"), find_all(screen, "~^Income Boost$")
         owner = lambda u: min((t for t in titles if t.cy < u.cy), key=lambda t: u.cy - t.cy, default=None)
         uses = [
             u
