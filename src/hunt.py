@@ -19,12 +19,13 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from .game import ROUTES, Game, StoppedError, TaskError, UnsafeError, close_x, color_patch, screen_name
-from .screen import Box, Screen, canon, edit_distance, find_all, number, stars
+from .screen import Box, Screen, canon, edit_distance, find_all, has, number, stars
 
 log = logging.getLogger("investorcity")
 
 DENY, DENY_ALL = r"^\W*Den[yguvj]\W*$", r"^\W*De[nmr][yguvj]\W*A[l1I|!]{2}\W*$"
-REFILL = 20  # seconds for an applicant list to fill again: inbox 10, an applicant every 2 s (Workers tab, all MAX)
+REFILL = 20.0  # seconds for an applicant list to fill again, when the Workers tab is unreadable (inbox 10, every 2 s)
+WORKERS = {"Real Estate Agent": r"^\W*(\d+)", "Telemarketer": r"([\d.]+)\s*s\b"}  # inbox size; seconds an applicant
 NAME = re.compile(r"^[A-Za-z][A-Za-z'\-]{2,}( [A-Za-z0-9][A-Za-z0-9'\-]*)*$")
 
 
@@ -160,6 +161,17 @@ def held(now: list[tuple[str, float]], before: list[tuple[str, float]], slack: f
     less; equal names in rows a notch apart would pass for still otherwise)."""
     near = [any(k == key and abs(a - b) <= slack for key, b in before) for k, a in now]
     return 2 * sum(near) > len(near)
+
+
+def worker(screen: Screen, name: str, pattern: str) -> float | None:
+    """A Workers tab card's number: the first under its name that pattern matches."""
+    for n in find_all(screen, f"~^{name}$"):
+        under = sorted(
+            (b for b in screen.lines if 0 < b.cy - n.cy <= 4.5 * n.h and abs(b.x - n.x) <= 3 * n.h), key=lambda b: b.cy
+        )
+        if (value := number(next((m[1] for b in under if (m := re.search(pattern, b.text))), ""))) is not None:
+            return value
+    return None
 
 
 def slot_change(before: tuple[int, int, Box] | None, change: int) -> Callable[[Screen], bool]:
@@ -362,6 +374,8 @@ class Hunter:
 
         self.game.check = check
         try:
+            if self.job and "refill" not in self.job:
+                self.job["refill"] = self.refill()
             while job := self.job:
                 todo, number = job["todo"], job["building"]
                 if number is None:
@@ -373,7 +387,7 @@ class Hunter:
                 others = any(n != number for n in todo)
                 try:
                     done = self.visit(
-                        number, entry, job["building"] is not None or (others and self.round_trip < REFILL)
+                        number, entry, job["building"] is not None or (others and self.round_trip < job["refill"])
                     )
                     entry["fails"] = job["failing"] = 0
                 except TaskError as e:
@@ -397,6 +411,30 @@ class Hunter:
             self.game.check = lambda: None
             with suppress(TaskError, StoppedError):
                 self.game.go("Main")
+
+    def refill(self) -> float:
+        """Seconds an applicant list takes to fill: the Workers tab's inbox size (Real Estate Agent) times the seconds
+        an applicant takes (Telemarketer), each the first number under its name (on "8->10", now's)."""
+        game, found = self.game, {}
+        with suppress(TaskError):
+            s = game.go("Workers")
+            if title := min(find_all(s, r"^.+\sWorkers$"), key=lambda b: b.y, default=None):
+                x, y = s.left + title.cx, s.top + title.cy + 8 * title.h  # on its list
+                up = True  # it stays scrolled where it was left: up to its top (Accountant), then down
+                for _ in range(10):
+                    found |= {k: v for k, p in WORKERS.items() if k not in found and (v := worker(s, k, p)) is not None}
+                    if len(found) == len(WORKERS):
+                        break
+                    up = up and not has(s, "~^Accountant$")
+                    game.vnc.wheel(x, y, up)
+                    s = game.screen(settle=True)
+            self.screen = game.go("Main", s)
+        if len(found) < len(WORKERS) or not all(found.values()):
+            log.info("Hunt: the Workers tab is unreadable (%s): a list refills in %.0f s, say.", found, REFILL)
+            return REFILL
+        inbox, every = found["Real Estate Agent"], found["Telemarketer"]
+        log.info("Hunt: inbox %d, an applicant every %g s: a list refills in %.0f s.", inbox, every, inbox * every)
+        return inbox * every
 
     def finish(self, why: str) -> None:
         job, self.job = self.job, None

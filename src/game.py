@@ -53,7 +53,7 @@ SCREENS: dict[str, Callable[[Screen], bool]] = {  # dialogs first: they sit on t
     "RetailShop": lambda s: has(s, "~^Dashboard$") and has(s, "~^Staff$"),
     "BoostsTab": lambda s: has(s, "~^Passes$") and has(s, "~^Income Boost$"),
     "Shop": lambda s: has(s, "~^Passes$") and find(s, "~^Boosts$", "~^Passes$", "column") is not None,
-    "Workers": lambda s: has(s, r"^.+\sWorkers$") and has(s, "~^Accountant$"),
+    "Workers": lambda s: has(s, r"^.+\sWorkers$"),  # the panel's title: "Sunshine City Workers"
     "Manage": _manage,
     "Main": lambda s: any(has(s, b) for b in BAR),
 }
@@ -70,6 +70,7 @@ class Route(NamedTuple):
 
 
 _SHOP, _MANAGE = ("~^Shop$", BAR), ("~^Manage", ("~^Workers$", "~Vehicles$"))  # on the bar, not a panel's title
+_WORKERS = ("~^Workers$", ("~^Manage", "~Vehicles$"))
 ROUTES = (  # bar buttons toggle
     Route("Main", "Shop", ("Shop", "BoostsTab"), 1, *_SHOP),
     Route("Workers", "Shop", ("Shop", "BoostsTab"), 1, *_SHOP),
@@ -78,6 +79,8 @@ ROUTES = (  # bar buttons toggle
     Route("BoostsTab", "Main", ("Main",), 2, *_SHOP),
     Route("Main", "Manage", ("Manage",), 1, *_MANAGE),
     Route("Manage", "Main", ("Main",), 2, *_MANAGE),
+    Route("Main", "Workers", ("Workers",), 1, *_WORKERS),
+    Route("Workers", "Main", ("Main",), 2, *_WORKERS),
     Route("Tenancy", "Manage", ("Manage",), 2, "x:~^Tenancy for"),
     Route("RetailShop", "Manage", ("Manage",), 2, "x:above:~^Dashboard$"),
     Route("Applicants", "Tenancy", ("Tenancy", "RetailShop"), 2, "x:~^Applicants"),
@@ -86,7 +89,7 @@ ROUTES = (  # bar buttons toggle
 POPUPS = (  # what shows it, and the key or the button that closes it
     ("Roblox menu", ("~Respawn$", "~Leave$"), ESC),
     ("purchase dialog", (DIALOG,), ESC),
-    ("Offline Earnings", ("~Offline Earnings",), "~^Collect$"),
+    ("Offline Earnings", ("~^Offline Earnings",), "~^Collect$"),  # not the Workers tab's "...offline earnings cap"
     ("emote wheel", ("~Select an Emote",), PERIOD),
     ("player list", ("~^People$", "~^NetWorth$"), TAB),
 )
