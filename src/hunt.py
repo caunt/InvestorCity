@@ -598,9 +598,8 @@ class Hunter:
             )
             return any(find_all(s, k.pane) for k in KINDS) and canon(name) in pane
 
-        self.screen = self.game.click(
-            f"{name} card", picture, opened, self.screen, settle=24
-        )  # "Toy Store" or "yStore"
+        # OCR reads "Toy Store" or "yStore": the spot under the name drifts with it
+        self.screen = self.game.click(f"{name} card", picture, opened, self.screen, settle=24)
         return name
 
     # ------------------------------------------------------------------ a building's workers
