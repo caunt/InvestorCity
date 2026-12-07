@@ -381,8 +381,8 @@ class Hunter:
                     entry["fails"], job["failing"] = entry["fails"] + 1, job["failing"] + 1
                     if done := entry["fails"] >= 3:
                         log.info("Hunt: building #%d skipped after 3 failures in a row.", number)
-                    if job["failing"] >= 4:
-                        log.info("Hunt: 4 visits in a row failed: restarting Roblox.")
+                    if job["failing"] >= 8:
+                        log.info("Hunt: 8 visits in a row failed: restarting Roblox.")
                         job["failing"] = 0
                         self.game.windows.stop()
                 if job["building"] is not None and (done or not entry["fails"]):  # a first look failed: again
@@ -574,11 +574,12 @@ class Hunter:
             return None
         if not (kind := next((k for k in KINDS if find_all(self.screen, k.pane)), None)):
             raise TaskError("the building's kind is unreadable")
-        self.screen = game.click(
+        self.screen = game.click(  # a wide tab whose icon OCR reads or not: its middle moves a little
             kind.pane,
             lambda s: next(iter(find_all(s, kind.pane)), None),
             lambda s: screen_name(s) == kind.dialog,
             self.screen,
+            settle=16,
         )
         try:
             if not (base := row_number(self.screen, kind.base, kind.value)):  # staff's shows only in Applicants
