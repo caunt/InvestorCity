@@ -420,9 +420,9 @@ class Game:
 
     def leaderboard(self) -> list[dict[str, int | str | None]]:
         """The NET WORTH board at spawn, read from close by, with the camera as a join leaves it: turned (arrow keys)
-        until the board's title shows, the board brought straight ahead (clear of the chat, top left), and the player
-        (an engine skin the camera follows) walked up to it until its title is large; the board under the title then
-        read at 4x. A read that misses the title is retried."""
+        until the board's title shows, the board brought straight ahead and below the top bar (clear of the chat, top
+        left), and the player (an engine skin the camera follows) walked up to it until its title is large; the board
+        under the title then read at 4x. A read that misses the title is retried."""
         title = lambda s: min(find_all(s, NET_WORTH), key=lambda b: b.y, default=None)
         screen = self.go("Main")
         for _ in range(24):  # 0.3 s of an arrow turns ~36 degrees (0.1 s may not register): two turns
@@ -432,8 +432,16 @@ class Game:
         else:
             return []
         misses = 0
+        x, y = screen.left + screen.width / 2, screen.top + screen.height * 0.6
         for _ in range(30):
-            if (off := board.cx - screen.width / 2) and abs(off) > 0.1 * screen.width:  # ~700 px of turn a second
+            if board.y < 0.14 * screen.height:  # under the top bar: a right-drag up tilts the camera up
+                self.vnc.pointer(x, y)
+                time.sleep(0.2)
+                for dy in range(0, -24, -4):
+                    self.vnc.pointer(x, y + dy, 4)
+                    time.sleep(0.05)
+                self.vnc.pointer(x, y - 20)
+            elif (off := board.cx - screen.width / 2) and abs(off) > 0.1 * screen.width:  # ~700 px of turn a second
                 self.vnc.key(LEFT if off < 0 else RIGHT, min(0.25, max(0.15, abs(off) / 900)))
             elif board.h < 0.03 * screen.height:
                 self.vnc.key(UP, 0.4)
