@@ -53,10 +53,10 @@ class Vnc:
         self.pointer(x, y)
         time.sleep(pause)
 
-    def key(self, keysym: int) -> None:
-        for down in (1, 0):
+    def key(self, keysym: int, hold: float = 0.15) -> None:
+        for down, pause in ((1, hold), (0, 0.15)):
             self._io(lambda down=down: self.sock.sendall(struct.pack(">BBxxI", 4, down, keysym)))
-            time.sleep(0.15)
+            time.sleep(pause)
 
     def pointer(self, x: float, y: float, buttons: int = 0) -> None:
         self.at = (round(x), round(y))

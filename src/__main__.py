@@ -1,6 +1,7 @@
 """python -m investorcity: keeps Roblox in Investor City, with an HTTP API on port 8080 inside the container:
 GET /status, GET /screenshot, POST /hunt?renters=6&workers=5&building=N (each optional; no building: every one),
-DELETE /hunt."""
+DELETE /hunt, GET /leaderboard (the NET WORTH board at spawn, as read at the last join), POST /leaderboard (rejoin
+for a fresh read; after a hunt)."""
 
 import io
 import logging
@@ -31,7 +32,8 @@ OTHER_DEVICE = re.compile(r"another device|different device|already playing", re
 class Watchdog:
     """Every 15 s: Roblox running, in the game, popups closed. Disconnected: Reconnect, and a restart after 3 min.
     Another device took the account: Reconnect after a minute, or after an hour when kicked again right after. No
-    game screen for 10 min: a restart. Every ~10 min the income boost and an anti-idle click; a hunt once started."""
+    game screen for 10 min: a restart. Every ~10 min the income boost and an anti-idle click; a hunt once started.
+    Each join first reads the NET WORTH board, while the camera is as the join left it."""
 
     def __init__(self, windows: Windows, game: Game) -> None:
         self.windows, self.game, self.hunter = windows, game, Hunter(game)
@@ -41,6 +43,8 @@ class Watchdog:
         self.next_launch, self.next_tasks, self.seen_at = now, now, now
         self.lost_at: float | None = None  # disconnected since
         self.reconnect_at, self.reconnected_at = 0.0, -1e9  # another device has the account
+        self.board: dict[str, Any] = {"read": None, "rows": []}
+        self.joined, self.rejoin = False, False  # joined: the board not read since; rejoin: for a fresh read
 
     def run(self) -> None:
         log.info("Watchdog started for place %d.", PLACE)
@@ -85,7 +89,7 @@ class Watchdog:
         if (now := time.monotonic()) < self.next_launch:
             return
         self.attempts += 1
-        self.seen_at, self.lost_at = now, None
+        self.seen_at, self.lost_at, self.joined = now, None, True
         self.set_state(f"launching ({why}; attempt {self.attempts})")
         self.windows.launch(LINKS[(self.attempts - 1) % 2].format(PLACE))
 
@@ -111,14 +115,20 @@ class Watchdog:
             return
         self.set_state(f"disconnected, reconnecting: {message}")
         self.game.tap(screen, reconnect[0], "Reconnect")
-        self.seen_at = now
+        self.seen_at, self.joined = now, True
 
     def in_game(self, screen: Screen) -> None:
         now = time.monotonic()
         self.set_state("in game")
         self.seen_at, self.lost_at, self.reconnect_at, self.attempts = now, None, 0, 0
         self.game.clear_popups(screen)
-        if self.hunter.job:
+        if self.joined:
+            self.joined = False
+            self.read_board()
+        if self.rejoin:
+            self.rejoin = False
+            self.restart("rejoining for a fresh NET WORTH board read")
+        elif self.hunter.job:
             self.hunter.run()
         elif now >= self.next_tasks:
             self.next_tasks = now + 600 + random.randint(0, 59)
@@ -133,6 +143,19 @@ class Watchdog:
                 self.failures = 0
                 self.restart("in-game tasks keep failing")
 
+    def read_board(self) -> None:
+        try:
+            rows = self.game.leaderboard()
+        except TaskError as e:
+            rows, why = [], str(e)
+        else:
+            why = "not in view anywhere around"
+        if not rows:
+            log.info("NET WORTH board not read: %s", why)
+            return
+        self.board = {"read": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "rows": rows}
+        log.info("NET WORTH board: %d rows read, #1 %s.", len(rows), rows[0]["name"])
+
 
 def api(dog: Watchdog) -> FastAPI:
     app = FastAPI(title="InvestorCity")
@@ -146,6 +169,14 @@ def api(dog: Watchdog) -> FastAPI:
         png = io.BytesIO()
         dog.game.vnc.screenshot().save(png, "PNG")
         return Response(png.getvalue(), media_type="image/png")
+
+    @app.get("/leaderboard")
+    def leaderboard() -> dict[str, Any]:
+        return dog.board
+
+    @app.post("/leaderboard")
+    def reread() -> None:
+        dog.rejoin = True
 
     @app.post("/hunt")
     def hunt(renters: int = 6, workers: int = 5, building: int | None = None) -> dict[str, Any]:

@@ -16,7 +16,8 @@ from .vm import Vnc, Windows
 
 log = logging.getLogger("investorcity")
 
-ESC, TAB, PERIOD = 0xFF1B, 0xFF09, 0x2E  # VNC keysyms
+ESC, TAB, PERIOD, RIGHT = 0xFF1B, 0xFF09, 0x2E, 0xFF53  # VNC keysyms
+NET_WORTH = "~NET WORTH"  # the top players board at spawn
 BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
 DIALOG = r"^(buy|purchase|get robux|buy robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
@@ -416,3 +417,44 @@ class Game:
                 log.info("Anti-idle: right-clicked the game world at %.0f,%.0f.", spot.x, spot.y)
                 return
         raise TaskError("no open game world on screen for the anti-idle click")
+
+    def leaderboard(self) -> list[dict[str, int | str | None]]:
+        """The NET WORTH board at spawn, with the camera as a join leaves it: zoomed out (the anti-idle), it backs into
+        an engine parked at spawn, and zoomed in to first person the mouse tilts it. The camera turned with the arrow
+        key in steps, a thorough read wherever the board's title shows (part of it may hide behind the HUD or the
+        podium), and the read with the most rows kept."""
+        screen, best = self.go("Main"), []
+        for _ in range(24):  # 0.3 s of the Right arrow turns ~36 degrees (0.1 s may not register): two turns
+            if has(screen, NET_WORTH):
+                if len(rows := board_rows(self.screen(thorough=True))) > len(best):
+                    best = rows
+            elif best:
+                break  # turned past it
+            self.vnc.key(RIGHT, 0.3)
+            screen = self.screen()
+        return best
+
+
+def board_rows(screen: Screen) -> list[dict[str, int | str | None]]:
+    """Rows under the board's title: '#1', and right of it the name over the net worth ('$75,405,009,117,741').
+    Net worths out of order with their ranks are misreads: the longest run in order is kept."""
+    if not (title := min(find_all(screen, NET_WORTH), key=lambda b: b.y, default=None)):
+        return []
+    near = [b for b in screen.lines if b.y > title.bottom and abs(b.cx - title.cx) < 3 * title.w]
+    rows = {}
+    for rank in near:
+        if not (m := re.fullmatch(r"#\s*(\d{1,3})", rank.text)):
+            continue
+        right = [b for b in near if b.x > rank.right - 2 and abs(b.cy - rank.cy) <= 2 * max(rank.h, 8)]
+        money = [b for b in right if re.fullmatch(r"\$[\dOoIl|][\d.,OoIl|]{4,}", b.text)]
+        if not (worth := min(money, key=lambda b: abs(b.cy - rank.cy), default=None)):
+            continue
+        names = [b for b in right if b.cy < worth.cy - 0.3 * worth.h and not b.text.startswith("$")]
+        name = min(names, key=lambda b: worth.cy - b.cy, default=None)
+        digits = re.sub(r"\D", "", worth.text.translate(str.maketrans("OoIl|", "00111")))
+        rows[int(m[1])] = {"rank": int(m[1]), "name": name.text if name else None, "net_worth": int(digits)}
+    runs: list[list[dict[str, int | str | None]]] = []
+    for row in (rows[k] for k in sorted(rows)):
+        before = max((r for r in runs if r[-1]["net_worth"] >= row["net_worth"]), key=len, default=[])
+        runs.append([*before, row])
+    return max(runs, key=len, default=[])
