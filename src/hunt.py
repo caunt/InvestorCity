@@ -514,7 +514,7 @@ class Hunter:
             walk = self.walk = Walk(key, t := self.thumb(grid))
         offset = walk.offset + ((t - walk.thumb) / walk.rate if walk.rate and None not in (t, walk.thumb) else 0)
         self.screen = game.screen(settle=True) if t is not None else self.settled(grid)
-        visible, misses, still, down = places(self.screen, grid), 0, 0, False
+        visible, misses, still, down, nudges = places(self.screen, grid), 0, 0, False, 0
         for _ in range(200):
             if visible is not None:
                 if screen_name(self.screen) != "Manage":  # never a notch on the game world: it zooms the camera
@@ -540,16 +540,19 @@ class Hunter:
                     return self.open_card(grid, found, pitch)
             known, pitch = number <= len(walk.seen), walk.pitch
             view = (walk.seen[number - 1][1] if known else walk.next()[1]) - offset if walk.seen else grid.top
+            toward = None  # a notch toward the middle, for a place in view that won't read (at an edge, a "!" badge)
             if not walk.seen or grid.top + 0.3 * pitch <= view <= grid.bottom - 0.25 * pitch:
                 if (misses := misses + 1) <= 2:  # in view, yet not read there: again, thoroughly
                     self.screen = game.screen(thorough=True)
                     visible = places(self.screen, grid)
                     continue
                 if known or not walk.seen or any(p.box.cy > view + 0.5 * pitch for p in visible):
-                    self.walk = None
-                    raise TaskError("lost its place in the building list")
-                # nothing there or after it: the list's end, if it no longer moves down
-            up, before = view < grid.top + 0.3 * pitch, t
+                    if (nudges := nudges + 1) > 2:
+                        self.walk = None
+                        raise TaskError("lost its place in the building list")
+                    toward = view < (grid.top + grid.bottom) / 2
+                # else nothing there or after it: the list's end, if it no longer moves down
+            up, before = view < grid.top + 0.3 * pitch if toward is None else toward, t
             far = walk.rate is not None and t is not None and not grid.top - pitch < view < grid.bottom + pitch
             game.vnc.wheel(x, y, up, pause=0.1)
             t = self.thumb(grid)

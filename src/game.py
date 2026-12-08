@@ -34,7 +34,8 @@ class StoppedError(Exception):
 
 
 class UnsafeError(Exception):
-    """The Robux safety refused a click."""
+    """A purchase dialog showed: no clicks for a day, a hunt stopped. A click refused alone is a TaskError: never made,
+    tried again later (one OCR misread, '090' by a card, once stopped a hunt for hours)."""
 
 
 def disconnected(screen: Screen) -> bool:
@@ -250,7 +251,8 @@ class Game:
 
     def tap(self, screen: Screen, box: Box, what: str, right: bool = False) -> None:
         if reason := self.unsafe(screen, box):
-            raise UnsafeError(f"not clicking '{what}': {reason}")
+            error = UnsafeError if time.monotonic() < self.locked_until else TaskError
+            raise error(f"not clicking '{what}': {reason}")
         self.vnc.click(screen.left + box.cx, screen.top + box.cy, right)
         self.vnc.pointer(screen.left + screen.width / 2, screen.top + 12)  # a cursor on a button hides its label
 
