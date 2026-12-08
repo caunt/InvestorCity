@@ -136,13 +136,14 @@ def cards(screen: Screen, kind: Kind, base: float | None, button: str = "") -> l
 
 
 def remove_button(screen: Screen, worker: Card) -> Box | None:
-    """The card's button, or a Fire button OCR missed: the salmon-red patch under the wage."""
+    """The card's button, or a Fire button OCR missed: the salmon-red patch under the wage, a whole button's size (a
+    card at a list's end shows a sliver of its Fire above the orange Recruit button: the two read as one patch)."""
     if worker.button or not worker.wage:
         return worker.button
     h, v = max(8, worker.value_box.h), worker.value_box
     salmon = lambda c: (c[..., 0] > 220) & (abs(c[..., 1] - 90) <= 35) & (abs(c[..., 2] - 88) <= 33)
     patch = color_patch(screen, Box(v.x - 5 * h, worker.wage.bottom + 1, v.w + 7 * h, 3 * h), salmon)
-    return patch if patch and patch.h <= 3 * h and patch.w <= 10 * h else None
+    return patch if patch and 0.4 * h <= patch.h <= 1.6 * h and patch.w <= 5 * h else None
 
 
 def find_deny_all(screen: Screen) -> Box | None:
