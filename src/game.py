@@ -16,7 +16,7 @@ from .vm import Vnc, Windows
 
 log = logging.getLogger("investorcity")
 
-ESC, TAB, PERIOD, RIGHT = 0xFF1B, 0xFF09, 0x2E, 0xFF53  # VNC keysyms
+ESC, TAB, PERIOD, LEFT, UP, RIGHT = 0xFF1B, 0xFF09, 0x2E, 0xFF51, 0xFF52, 0xFF53  # VNC keysyms
 NET_WORTH = "~NET WORTH"  # the top players board at spawn
 BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
@@ -419,20 +419,35 @@ class Game:
         raise TaskError("no open game world on screen for the anti-idle click")
 
     def leaderboard(self) -> list[dict[str, int | str | None]]:
-        """The NET WORTH board at spawn, with the camera as a join leaves it: zoomed out (the anti-idle), it backs into
-        an engine parked at spawn, and zoomed in to first person the mouse tilts it. The camera turned with the arrow
-        key in steps, a thorough read wherever the board's title shows (part of it may hide behind the HUD or the
-        podium), and the read with the most rows kept."""
-        screen, best = self.go("Main"), []
-        for _ in range(24):  # 0.3 s of the Right arrow turns ~36 degrees (0.1 s may not register): two turns
-            if has(screen, NET_WORTH):
-                if len(rows := board_rows(self.screen(thorough=True))) > len(best):
-                    best = rows
-            elif best:
-                break  # turned past it
-            self.vnc.key(RIGHT, 0.3)
+        """The NET WORTH board at spawn, read from close by: the camera turned (arrow keys) until the board's title
+        shows, the board brought straight ahead, and the player (an engine skin the camera follows) walked up to it
+        until its title is large; then the board under the title read at 4x. Chat lines over the board garble it:
+        they fade a while after the last message (a join posts some), so first a wait for that, a minute at most."""
+        screen = self.go("Main")
+        for _ in range(12):
+            if not any(len(b.text) > 22 and b.x < 0.4 * screen.width for b in screen.lines):  # a board line is shorter
+                break
+            time.sleep(5)
             screen = self.screen()
-        return best
+        title = lambda s: min(find_all(s, NET_WORTH), key=lambda b: b.y, default=None)
+        for _ in range(24):  # 0.3 s of an arrow turns ~36 degrees (0.1 s may not register): two turns
+            if board := title(screen := self.screen(thorough=True)):
+                break
+            self.vnc.key(RIGHT, 0.3)
+        else:
+            return []
+        for _ in range(20):
+            if (off := board.cx - screen.width / 2) and abs(off) > 0.06 * screen.width:  # ~700 px of turn a second
+                self.vnc.key(LEFT if off < 0 else RIGHT, min(0.3, max(0.1, abs(off) / 700)))
+            elif board.h < 0.03 * screen.height:
+                self.vnc.key(UP, 0.4)
+            else:
+                break
+            if not (board := title(screen := self.screen(thorough=True))):
+                return []
+        area = (board.cx - 1.6 * board.w, board.y - board.h, board.cx + 1.6 * board.w, board.bottom + 20 * board.h)
+        crop = screen.image.crop(tuple(max(0, int(v)) for v in area))
+        return board_rows(Screen(self.ocr.read(crop, scale=4), crop))
 
 
 def board_rows(screen: Screen) -> list[dict[str, int | str | None]]:

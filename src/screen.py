@@ -68,10 +68,11 @@ class Ocr:
 
         self.engine.text_rec = text_rec
 
-    def read(self, image: Image.Image, thorough: bool = False) -> list[Box]:
-        """Each line once; thorough adds a 2x read, as small text (a lone digit) reads better enlarged."""
-        lines = self._read(image, 1)
-        return lines + [b for b in self._read(image, 2) if not any(b.overlaps(a) for a in lines)] if thorough else lines
+    def read(self, image: Image.Image, thorough: bool = False, scale: int = 1) -> list[Box]:
+        """Each line once; thorough adds a read twice as large, as small text (a lone digit) reads better enlarged."""
+        lines = self._read(image, scale)
+        more = self._read(image, 2 * scale) if thorough else []
+        return lines + [b for b in more if not any(b.overlaps(a) for a in lines)]
 
     def _read(self, image: Image.Image, scale: int) -> list[Box]:
         if scale > 1:
