@@ -1,8 +1,8 @@
-"""The hunt, run only when asked for: in every building (or one), each renter below the stars wanted for renters, or
-staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing applicants
-for as long as that takes. Applicants come to every building at once, each list filling up while away: the buildings
-that need someone are visited in turns, one Deny All round at each, drawing on in one only while the next one's list
-is still refilling.
+"""The hunt, run only when asked for, until stopped: in every building (or one), each renter below the stars wanted for
+renters, or staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing
+applicants for as long as that takes; all done, every building is looked at again (a look misses some). Applicants
+come to every building at once, each list filling up while away: the buildings that need someone are visited in turns,
+one Deny All round at each, drawing on in one only while the next one's list is still refilling.
 
 Rentals open Tenancy (renters, Evict, "Find Renters"); shops, research facilities and venues open a dashboard (staff,
 Fire, "Recruit"). Both lead to Applicants, listed best first, where Deny All draws a new list."""
@@ -333,8 +333,8 @@ def scroll_thumb(screen: Screen, grid: Grid) -> float | None:
 
 
 class Hunter:
-    """Runs only when started, until every building is done or it is stopped. All it knows is in memory: the building
-    to look at next (None once all were), and the ones that need someone, in turn order."""
+    """Runs only when started, until stopped. All it knows is in memory: the building to look at next (None once all
+    were), and the ones that need someone, in turn order."""
 
     def __init__(self, game: Game) -> None:
         self.game, self.job, self.screen, self.stars = game, None, None, 6  # stars: wanted in the building at hand
@@ -359,11 +359,11 @@ class Hunter:
 
     def stop(self) -> None:
         if self.job:
-            log.info("Hunt stopped (%d buildings in turns).", len(self.job["todo"]))
+            log.info("Hunt stopped (%d buildings in turns): %s.", len(self.job["todo"]), self.summary())
         self.job = None
 
     def run(self) -> None:
-        """A first look at each building, then turns until all are done or a stop: one round of applicants at each,
+        """A look at each building, then turns until all are done, then looks again: one round of applicants at each,
         drawing on while the next one's list is still refilling (all along when it is the last). Leaving the game ends
         this call; the next one carries on. Visits failing in a row (a mouse held by the camera, a
         stuck screen) restart Roblox."""
@@ -379,9 +379,10 @@ class Hunter:
             while job := self.job:
                 todo, number = job["todo"], job["building"]
                 if number is None:
-                    if not todo:
-                        self.finish("every building done")
-                        return
+                    if not todo:  # a roster read short, a worker's stars misread: looked at again, some need someone
+                        log.info("Hunt: every building done, %s; looking at each again.", self.summary())
+                        job["building"] = job["only"] or 1
+                        continue
                     number = next(iter(todo))
                 entry = todo.get(number) or {"since": time.time(), "drawn": 0, "check": True, "fails": 0, "seen": 0.0}
                 after = next((e for n, e in todo.items() if n != number), None)  # the next in turn
@@ -435,16 +436,10 @@ class Hunter:
         log.info("Hunt: inbox %d, an applicant every %g s: a list refills in %.0f s.", inbox, every, inbox * every)
         return inbox * every
 
-    def finish(self, why: str) -> None:
-        job, self.job = self.job, None
+    def summary(self) -> str:
+        job = self.job
         seen = ", ".join(f"{k}*: {v}" for k, v in sorted(job["applicants"].items())) or "none"
-        log.info(
-            "Hunt finished, %s: %d hired in %.1f h; applicants seen %s.",
-            why,
-            job["hired"],
-            (time.time() - job["started"]) / 3600,
-            seen,
-        )
+        return f"{job['hired']} hired in {(time.time() - job['started']) / 3600:.1f} h; applicants seen {seen}"
 
     def wheel_to_end(
         self, x: float, y: float, up: bool, probe: Callable[[], list[tuple[str, float]]], slack: float = 40
