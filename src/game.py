@@ -365,7 +365,7 @@ class Game:
             if step.click.startswith("x:"):
                 locate = lambda s, title=step.click[2:]: close_x(s, title)
             else:
-                locate = label(step.click, step.near, step.relation)
+                locate = label(step.click, step.near or None, step.relation)
             try:
                 screen = self.click(
                     step.click, locate, lambda s, step=step: screen_name(s) in step.lands, screen, step.reads
