@@ -21,7 +21,7 @@ NET_WORTH = "~NET WORTH"  # the top players board at spawn
 BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
 DIALOG = r"^(buy|purchase|get robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
-QUESTS, QUEST = "~Quests$", r"^(In Pro\w*ss|Claim(ed)?)\W*$"  # the Quests panel's title; a quest's state, right of it
+QUESTS = "~Quests$"  # the Quests panel's title, "Sunshine City Quests"
 NEVER = ("Sell", "Leave", "Respawn", "Delete", "Demolish", "Evict All", "Select")
 STILL = 0.03  # the share of pixels that may change between two frames of a still game: its world moves behind
 
@@ -40,12 +40,11 @@ class UnsafeError(Exception):
 
 
 def dialog(screen: Screen) -> bool:
-    """A purchase dialog's text: not a quest's ("Buy your first car", its state on its row)."""
-    states = find_all(screen, QUEST)
-    return any(
-        not (b.text.lower().startswith("buy") and any(abs(q.cy - b.cy) <= 2 * max(b.h, q.h) for q in states))
-        for b in find_all(screen, DIALOG)
-    )
+    """A purchase dialog's text; in the Quests panel not a quest's: "Buy" and a number or two words more ("Buy your
+    first car", "Buy 30 properties"; not a Buy button, nor "Buy Item")."""
+    quests = has(screen, QUESTS) and has(screen, "~^Daily$") and has(screen, "~^Goals$")
+    quest = re.compile(r"^(?!.*(robux|R\$|[@©®]\s*\d))buy\s*(?!for\b)(\d|\S+\s+\S+)", re.IGNORECASE)
+    return any(re.search(DIALOG, b.text, re.IGNORECASE) and not (quests and quest.match(b.text)) for b in screen.lines)
 
 
 def disconnected(screen: Screen) -> bool:
