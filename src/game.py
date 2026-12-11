@@ -20,8 +20,8 @@ ESC, TAB, PERIOD, LEFT, UP, RIGHT = 0xFF1B, 0xFF09, 0x2E, 0xFF51, 0xFF52, 0xFF53
 NET_WORTH = "~NET WORTH"  # the top players board at spawn
 BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
-DIALOG = r"^(buy(?!\s*\d+\s*[a-z])|purchase|get robux)\b|\brobux\b|^Choose Player$"  # not a quest: "Buy 30 properties"
-QUESTS = "~Quests$"  # the Quests panel's title, "Sunshine City Quests"
+DIALOG = r"^(buy|purchase|get robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
+QUESTS, QUEST = "~Quests$", r"^(In Pro\w*ss|Claim(ed)?)\W*$"  # the Quests panel's title; a quest's state, right of it
 NEVER = ("Sell", "Leave", "Respawn", "Delete", "Demolish", "Evict All", "Select")
 STILL = 0.03  # the share of pixels that may change between two frames of a still game: its world moves behind
 
@@ -37,6 +37,15 @@ class StoppedError(Exception):
 class UnsafeError(Exception):
     """A purchase dialog showed: no clicks for a day, a hunt stopped. A click refused alone is a TaskError: never made,
     tried again later (one OCR misread, '090' by a card, once stopped a hunt for hours)."""
+
+
+def dialog(screen: Screen) -> bool:
+    """A purchase dialog's text: not a quest's ("Buy your first car", its state on its row)."""
+    states = find_all(screen, QUEST)
+    return any(
+        not (b.text.lower().startswith("buy") and any(abs(q.cy - b.cy) <= 2 * max(b.h, q.h) for q in states))
+        for b in find_all(screen, DIALOG)
+    )
 
 
 def disconnected(screen: Screen) -> bool:
@@ -94,7 +103,7 @@ ROUTES = (  # bar buttons toggle
 )
 POPUPS = (  # what shows it, and the key or the button that closes it
     ("Roblox menu", ("~Respawn$", "~Leave$"), ESC),
-    ("purchase dialog", (DIALOG,), ESC),
+    ("purchase dialog", (dialog,), ESC),
     ("Offline Earnings", ("~^Offline Earnings",), "~^Collect$"),  # not the Workers tab's "...offline earnings cap"
     ("emote wheel", ("~Select an Emote",), PERIOD),
     ("player list", ("~^People$", "~^NetWorth$"), TAB),
@@ -109,8 +118,12 @@ def screen_name(screen: Screen) -> str:
     return "Unknown"
 
 
+def shows(screen: Screen, label: str | Callable[[Screen], bool]) -> bool:
+    return label(screen) if callable(label) else has(screen, label)
+
+
 def popup(screen: Screen) -> tuple | None:
-    return next((p for p in POPUPS if all(has(screen, label) for label in p[1])), None)
+    return next((p for p in POPUPS if all(shows(screen, label) for label in p[1])), None)
 
 
 def first_step(source: str, target: str) -> Route | None:
@@ -248,7 +261,7 @@ class Game:
         """Why clicking the middle of `box` could spend Robux or break something, if it could."""
         if time.monotonic() < self.locked_until:
             return "clicks are off for a day after a purchase dialog"
-        if re.search(PURCHASE, box.text, re.IGNORECASE) or has(screen, DIALOG):
+        if re.search(PURCHASE, box.text, re.IGNORECASE) or dialog(screen):
             return "purchase text or a purchase dialog"
         if box.cy < 40:
             return "the title bar"
@@ -320,8 +333,8 @@ class Game:
                 if changed(screen, frame := self.capture()) >= STILL or changed(screen, frame, near) >= 0.02:
                     break
                 time.sleep(0.1)
-            if after := self.wait(lambda s: has(s, DIALOG) or verify(s), reads):
-                if has(after, DIALOG):  # refused before the click, so it came from it
+            if after := self.wait(lambda s: dialog(s) or verify(s), reads):
+                if dialog(after):  # refused before the click, so it came from it
                     self.locked_until = time.monotonic() + 24 * 3600
                     self.vnc.key(ESC)  # never the mouse near its Buy button
                     raise UnsafeError(f"a purchase dialog after clicking '{what}': Esc pressed, no clicks for 24 h")
@@ -338,7 +351,7 @@ class Game:
             log.info("Popup: %s.", name)
             if isinstance(action, int):
                 self.vnc.key(action)
-                if not (screen := self.wait(gone(labels[0]), 2)):
+                if not (screen := self.wait(lambda s, shown=labels[0]: not shows(s, shown), 2)):
                     raise TaskError(f"the {name} did not close")
             else:
                 amount = next((b.text for b in screen.lines if b.text.startswith("+$")), "")
@@ -418,15 +431,17 @@ class Game:
             self.go("Main")
 
     def quests(self) -> None:
-        """Quests' rewards, whenever its button shows a green dot: on each tab with a dot, every Claim, top first."""
+        """Quests' rewards, whenever its button shows a green dot: on each tab with a dot, every Claim, its list
+        scrolled down to find them (Goals is long; claimed ones go to its end)."""
         claims = lambda s: sorted(find_all(s, "~^Claim$"), key=lambda b: b.y)
+        names = lambda s: [b.text for b in s.lines if re.search("[a-z]{3}", b.text, re.IGNORECASE)]
 
         def claim(screen: Screen) -> Screen:
             button, n = claims(screen)[0], len(claims(screen))
-            row = sorted(
-                (b for b in screen.lines if abs(b.cy - button.cy) <= 2 * b.h and b.right < button.x), key=lambda b: b.x
+            row = [b for b in screen.lines if abs(b.cy - button.cy) <= 2 * b.h and b.right < button.x]
+            quest = next(
+                (b.text for b in sorted(row, key=lambda b: b.y) if re.search("[a-z]{3}", b.text, re.IGNORECASE)), "?"
             )
-            quest = next((b.text for b in row if re.search("[a-z]{3}", b.text, re.IGNORECASE)), "?")
             fewer, same = lambda s: len(claims(s)) < n, lambda s: len(claims(s)) >= n
             screen = self.click(f"Claim '{quest}'", lambda s: next(iter(claims(s)), None), fewer, screen, 2, same)
             log.info("Quests: claimed '%s'.", quest)
@@ -439,11 +454,27 @@ class Game:
         screen = self.go("Quests", screen)
         try:
             for tab in ("~^Daily$", "~^Weekly$", "~^Goals$"):
+                button = None
                 with suppress(LookupError):
-                    if dot(screen, find(screen, tab)):
-                        screen = self.click(tab, label(tab), lambda s: bool(claims(s)), screen)
-                        while claims(screen):
-                            screen = claim(screen)
+                    button = find(screen, tab)
+                if not dot(screen, button):
+                    continue
+                self.tap(screen, button, tab)  # proved by the Claims it shows
+                time.sleep(1)
+                screen = self.screen(thorough=True)
+                if not (title := min(find_all(screen, QUESTS), key=lambda b: b.y, default=None)):
+                    raise TaskError("the Quests panel closed")
+                x, y, still = screen.left + title.cx, screen.top + title.cy + 7 * title.h, 0
+                for _ in range(30):  # down the list, claiming
+                    if claims(screen):
+                        screen, still = claim(screen), 0
+                        continue
+                    if still >= 2:
+                        raise TaskError(f"Quests' {tab.strip('~^$')} shows a dot, and no Claim")
+                    before = names(screen)
+                    self.vnc.wheel(x, y, False)
+                    screen = self.screen(settle=True)
+                    still = still + 1 if names(screen) == before else 0
         finally:
             self.go("Main")
 
