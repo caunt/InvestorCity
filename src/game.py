@@ -20,7 +20,8 @@ ESC, TAB, PERIOD, LEFT, UP, RIGHT = 0xFF1B, 0xFF09, 0x2E, 0xFF51, 0xFF52, 0xFF53
 NET_WORTH = "~NET WORTH"  # the top players board at spawn
 BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
-DIALOG = r"^(buy|purchase|get robux|buy robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
+DIALOG = r"^(buy(?!\s*\d+\s*[a-z])|purchase|get robux)\b|\brobux\b|^Choose Player$"  # not a quest: "Buy 30 properties"
+QUESTS = "~Quests$"  # the Quests panel's title, "Sunshine City Quests"
 NEVER = ("Sell", "Leave", "Respawn", "Delete", "Demolish", "Evict All", "Select")
 STILL = 0.03  # the share of pixels that may change between two frames of a still game: its world moves behind
 
@@ -56,6 +57,7 @@ SCREENS: dict[str, Callable[[Screen], bool]] = {  # dialogs first: they sit on t
     "BoostsTab": lambda s: has(s, "~^Passes$") and has(s, "~^Income Boost$"),
     "Shop": lambda s: has(s, "~^Passes$") and find(s, "~^Boosts$", "~^Passes$", "column") is not None,
     "Workers": lambda s: has(s, r"^.+\sWorkers$"),  # the panel's title: "Sunshine City Workers"
+    "Quests": lambda s: has(s, QUESTS) and has(s, "~^Daily$") and has(s, "~^Goals$"),
     "Manage": _manage,
     "Main": lambda s: any(has(s, b) for b in BAR),
 }
@@ -83,6 +85,8 @@ ROUTES = (  # bar buttons toggle
     Route("Manage", "Main", ("Main",), 2, *_MANAGE),
     Route("Main", "Workers", ("Workers",), 1, *_WORKERS),
     Route("Workers", "Main", ("Main",), 2, *_WORKERS),
+    Route("Main", "Quests", ("Quests",), 1, "~^Quests$"),
+    Route("Quests", "Main", ("Main",), 2, f"x:{QUESTS}"),
     Route("Tenancy", "Manage", ("Manage",), 2, "x:~^Tenancy for"),
     Route("RetailShop", "Manage", ("Manage",), 2, "x:above:~^Dashboard$"),
     Route("Applicants", "Tenancy", ("Tenancy", "RetailShop"), 2, "x:~^Applicants"),
@@ -154,6 +158,16 @@ def color_patch(screen: Screen, area: Box, test: Callable[[np.ndarray], np.ndarr
     if len(xs) < 20:
         return None
     return Box(x0 + 2 * xs.min(), y0 + 2 * ys.min(), 2 * (xs.max() - xs.min()), 2 * (ys.max() - ys.min()), "x")
+
+
+def dot(screen: Screen, box: Box | None) -> bool:
+    """A green dot at a label's top right corner: something to claim there."""
+    if not box:
+        return False
+    green = lambda c: (c[..., 1] > 180) & (c[..., 0] < 140) & (c[..., 2] > 60) & (c[..., 2] < 190)
+    h = box.h
+    patch = color_patch(screen, Box(box.cx, box.y - 2.6 * h, box.w / 2 + 2 * h, 2.6 * h + box.h / 2), green)
+    return bool(patch and 0.6 * h <= patch.w <= 2.5 * h and 0.6 * h <= patch.h <= 2.5 * h)
 
 
 def close_x(screen: Screen, spec: str) -> Box | None:
@@ -400,6 +414,36 @@ class Game:
                 'Income Boost "Use 1"', lambda s: self.boost_stock(s)[0], left(stock - 1), screen, 2, left(stock)
             )
             log.info("Income Boost: used one, %d left.", stock - 1)
+        finally:
+            self.go("Main")
+
+    def quests(self) -> None:
+        """Quests' rewards, whenever its button shows a green dot: on each tab with a dot, every Claim, top first."""
+        claims = lambda s: sorted(find_all(s, "~^Claim$"), key=lambda b: b.y)
+
+        def claim(screen: Screen) -> Screen:
+            button, n = claims(screen)[0], len(claims(screen))
+            row = sorted(
+                (b for b in screen.lines if abs(b.cy - button.cy) <= 2 * b.h and b.right < button.x), key=lambda b: b.x
+            )
+            quest = next((b.text for b in row if re.search("[a-z]{3}", b.text, re.IGNORECASE)), "?")
+            fewer, same = lambda s: len(claims(s)) < n, lambda s: len(claims(s)) >= n
+            screen = self.click(f"Claim '{quest}'", lambda s: next(iter(claims(s)), None), fewer, screen, 2, same)
+            log.info("Quests: claimed '%s'.", quest)
+            return screen
+
+        screen = self.go("Main")
+        with suppress(LookupError):
+            if not dot(screen, find(screen, "~^Quests$")):
+                return
+        screen = self.go("Quests", screen)
+        try:
+            for tab in ("~^Daily$", "~^Weekly$", "~^Goals$"):
+                with suppress(LookupError):
+                    if dot(screen, find(screen, tab)):
+                        screen = self.click(tab, label(tab), lambda s: bool(claims(s)), screen)
+                        while claims(screen):
+                            screen = claim(screen)
         finally:
             self.go("Main")
 

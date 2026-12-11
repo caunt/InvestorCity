@@ -32,8 +32,8 @@ OTHER_DEVICE = re.compile(r"another device|different device|already playing", re
 class Watchdog:
     """Every 15 s: Roblox running, in the game, popups closed. Disconnected: Reconnect, and a restart after 3 min.
     Another device took the account: Reconnect after a minute, or after an hour when kicked again right after. No
-    game screen for 10 min: a restart. Every ~10 min the income boost and an anti-idle click; a hunt once started.
-    Each join first reads the NET WORTH board, while the camera is as the join left it."""
+    game screen for 10 min: a restart. Every ~10 min the income boost, Quests' rewards and an anti-idle click; a hunt
+    once started. Each join first reads the NET WORTH board, while the camera is as the join left it."""
 
     def __init__(self, windows: Windows, game: Game) -> None:
         self.windows, self.game, self.hunter = windows, game, Hunter(game)
@@ -132,7 +132,7 @@ class Watchdog:
             self.hunter.run()
         elif now >= self.next_tasks:
             self.next_tasks = now + 600 + random.randint(0, 59)
-            for task in (self.game.income_boost, self.game.anti_idle):
+            for task in (self.game.income_boost, self.game.quests, self.game.anti_idle):
                 try:
                     task()
                     self.failures = 0
