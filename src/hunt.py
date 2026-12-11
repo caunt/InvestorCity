@@ -1,8 +1,9 @@
-"""The hunt, run only when asked for, until stopped: in every building (or one), each renter below the stars wanted for
-renters, or staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing
-applicants for as long as that takes; all done, every building is looked at again (a look misses some). Applicants
-come to every building at once, each list filling up while away: the buildings that need someone are visited in turns,
-one Deny All round at each, drawing on in one only while the next one's list is still refilling.
+"""The hunt, run only when asked for: in every building (or one), each renter below the stars wanted for renters, or
+staff member below those wanted for staff, is replaced by an applicant who has them, one at a time, drawing applicants
+for as long as that takes; all done, every building is looked at again (a look misses some), until three looks in a row
+hire no one. Applicants come to every building at once, each list filling up while away: the buildings that need
+someone are visited in turns, one Deny All round at each, drawing on in one only while the next one's list is still
+refilling.
 
 Rentals open Tenancy (renters, Evict, "Find Renters"); shops, research facilities and venues open a dashboard (staff,
 Fire, "Recruit"). Both lead to Applicants, listed best first, where Deny All draws a new list."""
@@ -333,8 +334,8 @@ def scroll_thumb(screen: Screen, grid: Grid) -> float | None:
 
 
 class Hunter:
-    """Runs only when started, until stopped. All it knows is in memory: the building to look at next (None once all
-    were), and the ones that need someone, in turn order."""
+    """Runs only when started, until complete or stopped. All it knows is in memory: the building to look at next
+    (None once all were), and the ones that need someone, in turn order."""
 
     def __init__(self, game: Game) -> None:
         self.game, self.job, self.screen, self.stars = game, None, None, 6  # stars: wanted in the building at hand
@@ -348,6 +349,8 @@ class Hunter:
             "building": building or 1,
             "todo": {},
             "hired": 0,
+            "quiet": 0,  # looks at every building in a row that hired no one
+            "last": 0,  # hired as of the last of them
             "failing": 0,
             "applicants": {},
             "started": time.time(),
@@ -363,10 +366,10 @@ class Hunter:
         self.job = None
 
     def run(self) -> None:
-        """A look at each building, then turns until all are done, then looks again: one round of applicants at each,
-        drawing on while the next one's list is still refilling (all along when it is the last). Leaving the game ends
-        this call; the next one carries on. Visits failing in a row (a mouse held by the camera, a
-        stuck screen) restart Roblox."""
+        """A look at each building, then turns until all are done, then looks again, three in a row hiring no one
+        ending it: one round of applicants at each, drawing on while the next one's list is still refilling (all along
+        when it is the last). Leaving the game ends this call; the next one carries on. Visits failing in a row (a
+        mouse held by the camera, a stuck screen) restart Roblox."""
 
         def check() -> None:
             if not self.job:
@@ -380,6 +383,13 @@ class Hunter:
                 todo, number = job["todo"], job["building"]
                 if number is None:
                     if not todo:  # a roster read short, a worker's stars misread: looked at again, some need someone
+                        job["quiet"], job["last"] = job["quiet"] + 1 if job["hired"] == job["last"] else 0, job["hired"]
+                        if job["quiet"] >= 3:
+                            log.info(
+                                "Hunt complete, 3 looks at every building in a row hired no one: %s.", self.summary()
+                            )
+                            self.job = None
+                            return
                         log.info("Hunt: every building done, %s; looking at each again.", self.summary())
                         job["building"] = job["only"] or 1
                         continue
