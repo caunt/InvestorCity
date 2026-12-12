@@ -22,6 +22,7 @@ BAR = ("~^Manage", "~^Workers$", "~Vehicles$")  # the bottom bar
 PURCHASE = r"\bbuy\b|robux|\bR\$|purchase|premium"
 DIALOG = r"^(buy|purchase|get robux)\b|\brobux\b|^Choose Player$"  # a purchase, or gifting one
 QUESTS = "~Quests$"  # the Quests panel's title, "Sunshine City Quests"
+TABS = (r"^\W*Dai\w*", r"^\W*Week\w*", r"^\W*Goal\w*")  # its tabs: a green dot hides a last letter ("Weekl")
 NEVER = ("Sell", "Leave", "Respawn", "Delete", "Demolish", "Evict All", "Select")
 STILL = 0.03  # the share of pixels that may change between two frames of a still game: its world moves behind
 
@@ -42,7 +43,7 @@ class UnsafeError(Exception):
 def dialog(screen: Screen) -> bool:
     """A purchase dialog's text; in the Quests panel not a quest's: "Buy" and a number or two words more ("Buy your
     first car", "Buy 30 properties"; not a Buy button, nor "Buy Item")."""
-    quests = has(screen, QUESTS) and has(screen, "~^Daily$") and has(screen, "~^Goals$")
+    quests = SCREENS["Quests"](screen)
     quest = re.compile(r"^(?!.*(robux|R\$|[@©®]\s*\d))buy\s*(?!for\b)(\d|\S+\s+\S+)", re.IGNORECASE)
     return any(re.search(DIALOG, b.text, re.IGNORECASE) and not (quests and quest.match(b.text)) for b in screen.lines)
 
@@ -65,7 +66,7 @@ SCREENS: dict[str, Callable[[Screen], bool]] = {  # dialogs first: they sit on t
     "BoostsTab": lambda s: has(s, "~^Passes$") and has(s, "~^Income Boost$"),
     "Shop": lambda s: has(s, "~^Passes$") and find(s, "~^Boosts$", "~^Passes$", "column") is not None,
     "Workers": lambda s: has(s, r"^.+\sWorkers$"),  # the panel's title: "Sunshine City Workers"
-    "Quests": lambda s: has(s, QUESTS) and has(s, "~^Daily$") and has(s, "~^Goals$"),
+    "Quests": lambda s: has(s, QUESTS) and has(s, TABS[0]) and has(s, TABS[2]),
     "Manage": _manage,
     "Main": lambda s: any(has(s, b) for b in BAR),
 }
@@ -452,13 +453,15 @@ class Game:
                 return
         screen = self.go("Quests", screen)
         try:
-            for tab in ("~^Daily$", "~^Weekly$", "~^Goals$"):
+            dots = 0
+            for tab in TABS:
                 button = None
                 with suppress(LookupError):
                     button = find(screen, tab)
                 if not dot(screen, button):
                     continue
-                self.tap(screen, button, tab)  # proved by the Claims it shows
+                dots += 1
+                self.tap(screen, button, button.text)  # proved by the Claims it shows
                 time.sleep(1)
                 screen = self.screen(thorough=True)
                 if not (title := min(find_all(screen, QUESTS), key=lambda b: b.y, default=None)):
@@ -469,11 +472,13 @@ class Game:
                         screen, still = claim(screen), 0
                         continue
                     if still >= 2:
-                        raise TaskError(f"Quests' {tab.strip('~^$')} shows a dot, and no Claim")
+                        raise TaskError(f"Quests' {button.text} shows a dot, and no Claim")
                     before = names(screen)
                     self.vnc.wheel(x, y, False)
                     screen = self.screen(settle=True)
                     still = still + 1 if names(screen) == before else 0
+            if not dots:
+                raise TaskError("the Quests button shows a dot, and none of its tabs does")
         finally:
             self.go("Main")
 
