@@ -55,25 +55,28 @@ class Watchdog:
     def run(self) -> None:
         log.info("Watchdog started for place %d.", PLACE)
         while True:
+            down = False
             try:
                 self.tick()
-                self.error, self.down_at, self.cured = "", None, 0
+                self.error = ""
             except (TaskError, StoppedError, UnsafeError, UnavailableError) as e:
                 if str(e) != self.error:
                     log.info("%s", e)
-                self.error = str(e)
-                if isinstance(e, UnavailableError):
-                    self.cure()
+                self.error, down = str(e), isinstance(e, UnavailableError)
             except Exception:
                 log.exception("Unexpected error")
+            self.cure(down)
             time.sleep(15)
 
-    def cure(self) -> None:
+    def cure(self, down: bool) -> None:
+        if not down:
+            self.down_at, self.cured = None, 0
+            return
         self.down_at = self.down_at or time.monotonic()
-        down = time.monotonic() - self.down_at
-        if self.cured < len(CURES) and down > CURES[self.cured][0]:
+        seconds = time.monotonic() - self.down_at
+        if self.cured < len(CURES) and seconds > CURES[self.cured][0]:
             command, self.cured = CURES[self.cured][1], self.cured + 1
-            log.info("Windows has not answered for %.0f min: QEMU's '%s'.", down / 60, command)
+            log.info("Windows has not answered for %.0f min: QEMU's '%s'.", seconds / 60, command)
             with suppress(OSError):
                 monitor(command)
 
