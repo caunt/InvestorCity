@@ -21,6 +21,17 @@ class UnavailableError(Exception):
     """Windows, SSH or the agent is not up (yet)."""
 
 
+def monitor(command: str) -> None:
+    """A command to QEMU's monitor, its answer read to the end."""
+    with socket.socket(socket.AF_UNIX) as s, suppress(TimeoutError):
+        s.settimeout(3)
+        s.connect("/run/shm/monitor.sock")
+        s.recv(4096)  # its greeting
+        s.sendall(command.encode() + b"\n")
+        while s.recv(65536):
+            pass
+
+
 class Vnc:
     """Screenshots straight into memory, and real input through QEMU's USB tablet and keyboard."""
 
@@ -192,6 +203,10 @@ class Windows:
             self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # the VM's own network
             try:
                 self.client.connect(**self.login)
+                # a VM frozen or reset closes nothing: 30 s without an answer end it, not an hour
+                for option, value in ((socket.TCP_KEEPIDLE, 15), (socket.TCP_USER_TIMEOUT, 30000)):
+                    self.client.get_transport().sock.setsockopt(socket.IPPROTO_TCP, option, value)
+                self.client.get_transport().sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except (OSError, paramiko.SSHException) as e:
                 raise UnavailableError(f"SSH to {self.login['hostname']}: {e}") from e
         return self.client.get_transport()

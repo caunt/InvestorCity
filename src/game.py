@@ -403,8 +403,8 @@ class Game:
         if len(uses) != 1:
             return None, None
         if not (count := find(screen, r"^[0-9OoIl|]{1,4}$", use := uses[0], "above")):
-            spot = (use.x - 0.2 * use.w, use.y - 2.2 * use.h, use.right + 0.2 * use.w, use.y - 0.7 * use.h)
-            words = self.ocr.read(screen.image.crop(tuple(map(int, spot))), thorough=True)
+            spot = (use.x - 0.2 * use.w, use.y - 1.5 * use.h, use.right + 0.2 * use.w, use.y - 0.1 * use.h)
+            words = self.ocr.read(screen.image.crop(tuple(map(int, spot))), thorough=True, scale=2)
             count = words[0] if len(words) == 1 else None
         value = number(count.text.strip(".,:;")) if count else None
         return use, None if value is None else int(value)

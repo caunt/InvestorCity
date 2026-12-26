@@ -10,6 +10,7 @@ import random
 import re
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -19,21 +20,25 @@ from fastapi import FastAPI, Response
 from .game import Game, StoppedError, TaskError, UnsafeError, disconnected, popup, screen_name
 from .hunt import Hunter
 from .screen import Ocr, Screen, find_all
-from .vm import UnavailableError, Vnc, Windows
+from .vm import UnavailableError, Vnc, Windows, monitor
 
 log = logging.getLogger("investorcity")
 
 PLACE = 70476134485723
 LINKS = ("roblox://experiences/start?placeId={}", "roblox://placeId={}")  # taken in turns while launches fail
 BACKOFF = (0, 2, 5, 10, 20, 30)  # minutes before the next launch, by failed launches in a row
+# Seconds Windows does not answer, and what QEMU's monitor is told then. It once hung for 2.5 days, every core spinning,
+# and came back as their registers were read; a reset only much later, as an update may take a while.
+CURES = ((300, "info registers -a"), (1800, "system_reset"))
 OTHER_DEVICE = re.compile(r"another device|different device|already playing", re.IGNORECASE)
 
 
 class Watchdog:
     """Every 15 s: Roblox running, in the game, popups closed. Disconnected: Reconnect, and a restart after 3 min.
     Another device took the account: Reconnect after a minute, or after an hour when kicked again right after. No
-    game screen for 10 min: a restart. Every ~10 min the income boost, Quests' rewards and an anti-idle click; a hunt
-    once started. Each join first reads the NET WORTH board, while the camera is as the join left it."""
+    game screen for 10 min: a restart. Windows frozen: CURES. Every ~10 min the income boost, Quests' rewards and an
+    anti-idle click; a hunt once started. Each join first reads the NET WORTH board, while the camera is as the join
+    left it."""
 
     def __init__(self, windows: Windows, game: Game) -> None:
         self.windows, self.game, self.hunter = windows, game, Hunter(game)
@@ -44,6 +49,7 @@ class Watchdog:
         self.lost_at: float | None = None  # disconnected since
         self.reconnect_at, self.reconnected_at = 0.0, -1e9  # another device has the account
         self.board: dict[str, Any] = {"read": None, "rows": []}
+        self.down_at, self.cured = None, len(CURES)  # no cures before Windows first answered: it may be installing
         self.joined, self.rejoin = False, False  # joined: the board not read since; rejoin: for a fresh read
 
     def run(self) -> None:
@@ -51,14 +57,25 @@ class Watchdog:
         while True:
             try:
                 self.tick()
-                self.error = ""
+                self.error, self.down_at, self.cured = "", None, 0
             except (TaskError, StoppedError, UnsafeError, UnavailableError) as e:
                 if str(e) != self.error:
                     log.info("%s", e)
                 self.error = str(e)
+                if isinstance(e, UnavailableError):
+                    self.cure()
             except Exception:
                 log.exception("Unexpected error")
             time.sleep(15)
+
+    def cure(self) -> None:
+        self.down_at = self.down_at or time.monotonic()
+        down = time.monotonic() - self.down_at
+        if self.cured < len(CURES) and down > CURES[self.cured][0]:
+            command, self.cured = CURES[self.cured][1], self.cured + 1
+            log.info("Windows has not answered for %.0f min: QEMU's '%s'.", down / 60, command)
+            with suppress(OSError):
+                monitor(command)
 
     def set_state(self, state: str) -> None:
         if state != self.state:
